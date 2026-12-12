@@ -1,0 +1,25 @@
+[package]
+name = "rla-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-performance multithreaded DevOps log analysis engine"
+
+[dependencies]
+aho-corasick.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+simdutf8.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "throughput"
+harness = false
+
+[lints]
+workspace = true

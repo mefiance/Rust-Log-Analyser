@@ -1,0 +1,131 @@
+# RLA — Rust Log Analyser
+
+Fast, multithreaded DevOps log interpreter written in Rust (Edition 2024), following the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html).
+
+**`rla`** turns noisy logs from **Docker / Compose**, **k3s / Kubernetes**, **Linux / Ubuntu OS** (`syslog`, `journalctl`, `dmesg`, `apt`/`dpkg`, `systemd`), and **Git** into plain-English error root causes + common fixes, condenses healthy `OK` logs into a short milestone timeline, and optionally exports structured JSON.
+
+---
+
+## Installation
+
+Requires Rust 2024 toolchain (`rustc` / `cargo`):
+
+```bash
+# Install `rla` into ~/.cargo/bin
+cargo install --path crates/rla-cli
+```
+
+Or build the release binary directly in the workspace:
+
+```bash
+cargo build --release --workspace
+# Binary: ./target/release/rla
+```
+
+---
+
+## Usage (`rla`)
+
+### 1. Wrap any DevOps command
+
+Prefix any command with `rla`. Flags after the command name are forwarded untouched:
+
+```bash
+rla docker compose logs --tail 50
+rla kubectl logs my-pod --tail=100
+rla journalctl -u k3s -n 200
+rla dmesg
+rla git log -n 20
+rla git push origin main
+```
+
+### 2. Pipe from `stdin`
+
+```bash
+docker compose logs --tail 50 | rla
+kubectl logs -n kube-system coredns-abc | rla
+cat /var/log/syslog | rla
+```
+
+### 3. Analyze log files directly (zero-copy `mmap`)
+
+```bash
+rla /var/log/syslog
+rla /var/log/kern.log /var/log/auth.log
+rla -f app.log -f worker.log
+```
+
+### 4. Save structured JSON
+
+Pass `-o <PATH>` to write the structured `LogReport` JSON directly, or omit it in an interactive terminal to be prompted after the summary:
+
+```bash
+# Direct export (creates parent directories automatically)
+rla -o reports/docker.json docker compose logs --tail 200
+
+# CI / non-interactive mode
+rla --no-color --no-prompt -o out.json kubectl logs api-pod
+```
+
+---
+
+## CLI Flags
+
+Place `rla` flags **before** the wrapped command:
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-s, --source <TYPE>` | `auto` | Force domain parser: `auto`, `docker` (`compose`), `k3s` (`k8s`, `kubernetes`), `os` (`linux`, `ubuntu`, `systemd`, `syslog`), `git`, or `generic` |
+| `-f, --file <PATH>` | *(none)* | Explicitly read one or more log files (repeatable) |
+| `-o, --out <PATH>` | *(none)* | Write full structured JSON report to `<PATH>` without prompting |
+| `-t, --threads <N>` | All CPU cores | Override Rayon worker thread count |
+| `--max-events <N>` | `15` | Maximum condensed healthy milestone events to display |
+| `--no-color` | `false` | Disable ANSI colors (also respects `NO_COLOR`) |
+| `--no-prompt` | `false` | Skip the interactive JSON export prompt |
+| `-h, --help` / `-V, --version` | — | Print help or version |
+
+---
+
+## Supported Domains
+
+- **Docker (`docker`)**: Parses Compose service prefixes (`service  | ...`), ISO timestamps, and log levels. Detects port conflicts, `OOMKilled` (exit 137), image pull/registry auth failures, unreachable Docker daemon, `ECONNREFUSED`, DNS failures, bind-mount `EACCES`, `ENOSPC`, `SIGSEGV` (exit 139), exec format mismatches, unhealthy containers, DB auth errors, and missing env/files; collapses routine healthchecks.
+- **k3s / Kubernetes (`k3s`)**: Parses `klog` (`[IWEF]mmdd ...`), containerd `logfmt`, and `kubectl` logs. Detects `CrashLoopBackOff`, `ImagePullBackOff`, `OOMKilled`, `FailedScheduling`, readiness/liveness probe failures, `CreateContainerConfigError`, `FailedMount`/PVC binding errors, `x509` TLS errors, unreachable API server (`6443`), datastore/etcd timeouts, RBAC forbidden, and `NodeNotReady`/pressure events; collapses routine controller sync noise.
+- **Linux / Ubuntu OS (`os`)**: Parses BSD `syslog`, ISO `journalctl`, `dmesg`, and `apt`/`dpkg`. Detects kernel OOM killer, `ENOSPC`, storage I/O / read-only remounts, failed `systemd` units, SSH/PAM auth failures, `apt`/`dpkg` locks and broken dependencies, segfaults, network/DNS link failures, AppArmor/permission denials, and `EMFILE` open-file limits; collapses routine CRON/PAM housekeeping.
+- **Git (`git`)**: Parses `git log` commits (`commit <sha>` and `--oneline`) and operational errors (`fatal:`, `error:`, `warning:`). Detects merge/rebase conflicts, non-fast-forward rejections, SSH/HTTPS auth failures, stale `.git/index.lock`, dirty working tree collisions, detached `HEAD`, unrelated histories, declined hooks, large-file/RPC errors, and bad revisions.
+
+---
+
+## Performance & Architecture
+
+```text
+clitool/
+├── Cargo.toml            # Workspace config (opt-level=3, thin LTO, strict Clippy lints)
+└── crates/
+    ├── rla-core/         # Zero-copy scanner, Aho-Corasick rules, Rayon map-reduce engine
+    └── rla-cli/          # Smart CLI wrapper, concurrent pipe drainer, renderer, JSON export
+```
+
+- **Zero-copy file input:** `memmap2` memory-mapped files with safe fallback for special/empty files.
+- **SIMD scanning & documented `unsafe`:** `memchr` splits newline-aligned chunks; `simdutf8` validates chunks in bulk so valid UTF-8 line slices convert via `std::str::from_utf8_unchecked` with `// SAFETY:` invariants (falling back to lossy decoding on invalid UTF-8).
+- **Lock-free multithreading:** Inputs `>= 64 KiB` split across Rayon worker threads into independent `ChunkAccumulator`s and merge deterministically in chunk order.
+
+Measured on a ~4 MiB mixed Docker log corpus (`cargo bench -p rla-core --bench throughput -- --warm-up-time 1 --measurement-time 2 --sample-size 10`):
+- `line_scanner/safe_per_line_utf8`: `640.18 µs` (`6.10 GiB/s`)
+- `line_scanner/unsafe_simdutf8_bulk`: `479.24 µs` (`8.15 GiB/s`)
+- `analyze_bytes/single_thread`: `17.89 ms` (`223.62 MiB/s`)
+- `analyze_bytes/multi_thread_rayon`: `7.30 ms` (`548.10 MiB/s`, up to `836.19 MiB/s`)
+
+---
+
+## Development & Verification
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo bench -p rla-core --bench throughput
+```
+
+## License
+
+[MIT](LICENSE)

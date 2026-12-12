@@ -1,0 +1,19 @@
+[package]
+name = "rla-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RLA (Rust Log Analyser) — fast multithreaded CLI log interpreter for Docker, k3s, Linux/Ubuntu OS, and Git"
+
+[[bin]]
+name = "rla"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rla-core = { path = "../rla-core" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

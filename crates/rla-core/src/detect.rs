@@ -1,0 +1,273 @@
+use std::path::Path;
+
+use crate::rules::contains_ascii_ignore_case;
+use crate::scan::for_each_line_fast;
+use crate::source::LogSource;
+
+/// Infers log source from the wrapped command name and arguments.
+pub fn detect_from_command(cmd_args: &[String]) -> Option<LogSource> {
+    let first = cmd_args.first()?;
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first.as_str())
+        .to_ascii_lowercase();
+
+    match bin.as_str() {
+        "docker" | "docker-compose" | "podman" | "podman-compose" => Some(LogSource::Docker),
+        "k3s" | "kubectl" | "crictl" | "helm" | "k9s" => Some(LogSource::K3s),
+        "git" => Some(LogSource::Git),
+        "journalctl" => {
+            let mentions_k3s = cmd_args
+                .iter()
+                .any(|arg| contains_ascii_ignore_case(arg.as_bytes(), b"k3s"));
+            if mentions_k3s {
+                Some(LogSource::K3s)
+            } else {
+                Some(LogSource::Os)
+            }
+        }
+        "dmesg" | "apt" | "apt-get" | "dpkg" | "systemctl" | "service" | "ufw" => {
+            Some(LogSource::Os)
+        }
+        _ => None,
+    }
+}
+
+/// Infers log source from a log file path.
+pub fn detect_from_path(path: &Path) -> Option<LogSource> {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("k3s") || lower.contains("kubelet") || lower.contains("containerd") {
+        return Some(LogSource::K3s);
+    }
+    if lower.contains("docker") || lower.contains("compose") {
+        return Some(LogSource::Docker);
+    }
+    if lower.contains("syslog")
+        || lower.contains("kern.log")
+        || lower.contains("auth.log")
+        || lower.contains("dpkg.log")
+        || lower.contains("apt/")
+        || lower.contains("journal")
+        || lower.contains("dmesg")
+    {
+        return Some(LogSource::Os);
+    }
+    if lower.contains(".git") || lower.ends_with("git.log") {
+        return Some(LogSource::Git);
+    }
+    None
+}
+
+/// Scores the first 64 lines of raw log bytes to auto-detect the most likely domain.
+pub fn detect_from_content(data: &[u8]) -> LogSource {
+    let sample_limit = data.len().min(32 * 1024);
+    let sample = &data[..sample_limit];
+
+    let mut docker_score = 0u32;
+    let mut k3s_score = 0u32;
+    let mut os_score = 0u32;
+    let mut git_score = 0u32;
+    let mut seen_lines = 0usize;
+
+    for_each_line_fast(sample, |line| {
+        if seen_lines >= 64 {
+            return;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        seen_lines += 1;
+        let b = trimmed.as_bytes();
+
+        // Docker / Compose signals.
+        if trimmed.contains("  | ") || trimmed.contains(" | ") {
+            docker_score += 3;
+        }
+        if contains_ascii_ignore_case(b, b"docker")
+            || contains_ascii_ignore_case(b, b"compose")
+            || contains_ascii_ignore_case(b, b"manifest unknown")
+            || contains_ascii_ignore_case(b, b"pull access denied")
+        {
+            docker_score += 3;
+        }
+
+        // k3s / Kubernetes signals.
+        if looks_like_klog_prefix(trimmed) {
+            k3s_score += 4;
+        }
+        if contains_ascii_ignore_case(b, b"k3s")
+            || contains_ascii_ignore_case(b, b"kubelet")
+            || contains_ascii_ignore_case(b, b"crashloopbackoff")
+            || contains_ascii_ignore_case(b, b"imagepullbackoff")
+            || contains_ascii_ignore_case(b, b"failedscheduling")
+            || contains_ascii_ignore_case(b, b"apiserver")
+            || contains_ascii_ignore_case(b, b"containerd")
+        {
+            k3s_score += 4;
+        }
+
+        // Git signals.
+        if is_git_commit_header(trimmed)
+            || is_git_oneline(trimmed)
+            || trimmed.starts_with("Author:")
+            || trimmed.starts_with("Date:")
+            || trimmed.starts_with("CONFLICT (")
+            || contains_ascii_ignore_case(b, b"not a git repository")
+            || contains_ascii_ignore_case(b, b"non-fast-forward")
+        {
+            git_score += 4;
+        }
+
+        // OS (Linux / Ubuntu / systemd / apt / dmesg) signals.
+        if looks_like_syslog_prefix(trimmed) || looks_like_dmesg_prefix(trimmed) {
+            os_score += 3;
+        }
+        if contains_ascii_ignore_case(b, b"systemd[")
+            || contains_ascii_ignore_case(b, b"sshd[")
+            || contains_ascii_ignore_case(b, b"kernel:")
+            || contains_ascii_ignore_case(b, b"oom-killer")
+            || contains_ascii_ignore_case(b, b"dpkg")
+            || contains_ascii_ignore_case(b, b"apt-get")
+            || contains_ascii_ignore_case(b, b"ubuntu")
+        {
+            os_score += 3;
+        }
+    });
+
+    let max_score = docker_score.max(k3s_score).max(os_score).max(git_score);
+    if max_score < 3 {
+        return LogSource::Generic;
+    }
+    if k3s_score == max_score {
+        LogSource::K3s
+    } else if docker_score == max_score {
+        LogSource::Docker
+    } else if git_score == max_score {
+        LogSource::Git
+    } else {
+        LogSource::Os
+    }
+}
+
+fn looks_like_klog_prefix(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 20
+        && matches!(b[0], b'I' | b'W' | b'E' | b'F')
+        && b[1..5].iter().all(u8::is_ascii_digit)
+        && b[5] == b' '
+        && b[6..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b':'
+}
+
+fn looks_like_syslog_prefix(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.len() < 16 {
+        return false;
+    }
+    let months = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ];
+    months.iter().any(|m| &b[..3] == *m) && b[3] == b' ' && b[9] == b':' && b[12] == b':'
+}
+
+fn looks_like_dmesg_prefix(line: &str) -> bool {
+    let b = line.as_bytes();
+    if !b.starts_with(b"[") {
+        return false;
+    }
+    let Some(close) = b.iter().position(|&c| c == b']') else {
+        return false;
+    };
+    close > 2
+        && close < 20
+        && b[1..close]
+            .iter()
+            .all(|&c| c.is_ascii_digit() || c == b' ' || c == b'.')
+}
+
+fn is_git_commit_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("commit ") else {
+        return false;
+    };
+    let hash = rest.split_whitespace().next().unwrap_or("");
+    hash.len() >= 7 && hash.len() <= 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_git_oneline(line: &str) -> bool {
+    let mut parts = line.splitn(2, ' ');
+    let Some(hash) = parts.next() else {
+        return false;
+    };
+    let Some(subject) = parts.next() else {
+        return false;
+    };
+    !subject.is_empty()
+        && (7..=40).contains(&hash.len())
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{detect_from_command, detect_from_content, detect_from_path};
+    use crate::source::LogSource;
+
+    #[test]
+    fn command_detection_maps_expected_tools() {
+        assert_eq!(
+            detect_from_command(&["docker".into(), "compose".into(), "logs".into()]),
+            Some(LogSource::Docker)
+        );
+        assert_eq!(
+            detect_from_command(&["kubectl".into(), "logs".into(), "api".into()]),
+            Some(LogSource::K3s)
+        );
+        assert_eq!(
+            detect_from_command(&["journalctl".into(), "-u".into(), "k3s".into()]),
+            Some(LogSource::K3s)
+        );
+        assert_eq!(
+            detect_from_command(&["journalctl".into(), "-n".into(), "50".into()]),
+            Some(LogSource::Os)
+        );
+        assert_eq!(
+            detect_from_command(&["git".into(), "log".into(), "-n".into(), "10".into()]),
+            Some(LogSource::Git)
+        );
+    }
+
+    #[test]
+    fn path_detection_recognizes_common_logs() {
+        assert_eq!(
+            detect_from_path(Path::new("/var/log/syslog")),
+            Some(LogSource::Os)
+        );
+        assert_eq!(
+            detect_from_path(Path::new("/var/log/k3s.log")),
+            Some(LogSource::K3s)
+        );
+        assert_eq!(
+            detect_from_path(Path::new("docker-compose.log")),
+            Some(LogSource::Docker)
+        );
+    }
+
+    #[test]
+    fn content_detection_distinguishes_domains() {
+        let docker = b"api-1  | 2026-01-01T10:00:00Z INFO server listening\n";
+        assert_eq!(detect_from_content(docker), LogSource::Docker);
+
+        let k3s = b"E1212 06:00:00.123456 1 pod_workers.go:999] Back-off restarting failed container CrashLoopBackOff\n";
+        assert_eq!(detect_from_content(k3s), LogSource::K3s);
+
+        let os = b"Dec 12 06:00:01 ubuntu systemd[1]: Failed to start nginx.service.\n";
+        assert_eq!(detect_from_content(os), LogSource::Os);
+
+        let git = b"commit 9f8e7d6c5b4a32109876543210fedcba98765432\nAuthor: Dev <dev@example.com>\nDate: Mon Dec 12 2026\n\n    fix: build\n";
+        assert_eq!(detect_from_content(git), LogSource::Git);
+    }
+}
