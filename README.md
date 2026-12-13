@@ -8,16 +8,23 @@ Fast, multithreaded DevOps log interpreter written in Rust (Edition 2024), follo
 
 ## Installation
 
-Requires Rust 2024 toolchain (`rustc` / `cargo`):
+### One-line install (macOS & Linux — no Rust required)
 
 ```bash
-# Install `rla` into ~/.cargo/bin
-cargo install --path crates/rla-cli
+curl -fsSL https://raw.githubusercontent.com/mefiance/Rust-Log-Analyser/main/install.sh | sh
 ```
 
-Or build the release binary directly in the workspace:
+### Install with Cargo
 
 ```bash
+cargo install --git https://github.com/mefiance/Rust-Log-Analyser rla-cli
+```
+
+### Build from source
+
+```bash
+cargo install --path crates/rla-cli
+# or:
 cargo build --release --workspace
 # Binary: ./target/release/rla
 ```
