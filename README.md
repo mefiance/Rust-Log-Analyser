@@ -2,17 +2,27 @@
 
 Fast, multithreaded DevOps log interpreter written in Rust (Edition 2024), following the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html).
 
-**`rla`** turns noisy logs from **Docker / Compose**, **k3s / Kubernetes**, **Linux / Ubuntu OS** (`syslog`, `journalctl`, `dmesg`, `apt`/`dpkg`, `systemd`), and **Git** into plain-English error root causes + common fixes, condenses healthy `OK` logs into a short milestone timeline, and optionally exports structured JSON.
+**`rla`** turns noisy logs from **Docker / Compose**, **k3s / Kubernetes**, **Linux / Ubuntu OS** (`syslog`, `journalctl`, `dmesg`, `apt`/`dpkg`, `systemd`), and **Git** into plain-English error root causes + common fixes, condenses healthy `OK` logs into a short milestone timeline, and optionally exports structured JSON. Supports **macOS, Linux, and Windows 10 & 11** (`x86_64` and `ARM64`).
 
 ---
 
 ## Installation
+
+### One-line install (Windows 10 & 11 — PowerShell, no Rust required)
+
+```powershell
+irm https://raw.githubusercontent.com/mefiance/Rust-Log-Analyser/main/install.ps1 | iex
+```
+
+Downloads the prebuilt statically linked `rla.exe` (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`), verifies its SHA-256 checksum against `checksums.txt`, installs it to `%LOCALAPPDATA%\Programs\rla\bin`, and adds that directory to your User `PATH`. Override the tag or install directory with `$env:RLA_VERSION` or `$env:RLA_INSTALL_DIR`.
 
 ### One-line install (macOS & Linux — no Rust required)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mefiance/Rust-Log-Analyser/main/install.sh | sh
 ```
+
+*(Git Bash / MSYS2 users on Windows are directed to use `install.ps1` in PowerShell above.)*
 
 ### Install with Cargo
 
@@ -26,7 +36,7 @@ cargo install --git https://github.com/mefiance/Rust-Log-Analyser rla-cli
 cargo install --path crates/rla-cli
 # or:
 cargo build --release --workspace
-# Binary: ./target/release/rla
+# Binary: ./target/release/rla (or .\target\release\rla.exe on Windows)
 ```
 
 ---
@@ -54,12 +64,22 @@ kubectl logs -n kube-system coredns-abc | rla
 cat /var/log/syslog | rla
 ```
 
+```powershell
+# PowerShell (Windows 10 & 11)
+Get-Content app.log | rla
+```
+
 ### 3. Analyze log files directly (zero-copy `mmap`)
 
 ```bash
 rla /var/log/syslog
 rla /var/log/kern.log /var/log/auth.log
 rla -f app.log -f worker.log
+```
+
+```powershell
+# PowerShell (Windows 10 & 11)
+rla C:\logs\app.log
 ```
 
 ### 4. Save structured JSON
@@ -72,6 +92,11 @@ rla -o reports/docker.json docker compose logs --tail 200
 
 # CI / non-interactive mode
 rla --no-color --no-prompt -o out.json kubectl logs api-pod
+```
+
+```powershell
+# PowerShell (Windows 10 & 11)
+rla -o reports\docker.json docker compose logs --tail 200
 ```
 
 ---
@@ -115,6 +140,7 @@ clitool/
 - **Zero-copy file input:** `memmap2` memory-mapped files with safe fallback for special/empty files.
 - **SIMD scanning & documented `unsafe`:** `memchr` splits newline-aligned chunks; `simdutf8` validates chunks in bulk so valid UTF-8 line slices convert via `std::str::from_utf8_unchecked` with `// SAFETY:` invariants (falling back to lossy decoding on invalid UTF-8).
 - **Lock-free multithreading:** Inputs `>= 64 KiB` split across Rayon worker threads into independent `ChunkAccumulator`s and merge deterministically in chunk order.
+- **Windows 10 & 11 native support:** Statically linked MSVC CRT binaries (`x86_64` & `ARM64`, no Visual C++ Redistributable required), automatic UTF-8 BOM and UTF-16LE/UTF-16BE (PowerShell redirected output) transcoding with CRLF handling, Win32 ANSI virtual terminal enablement (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`), `PATHEXT` lookup for `.exe`/`.cmd`/`.bat` without shell injection, and `CONIN$` interactive prompt support when piping `stdin`.
 
 Measured on a ~4 MiB mixed Docker log corpus (`cargo bench -p rla-core --bench throughput -- --warm-up-time 1 --measurement-time 2 --sample-size 10`):
 - `line_scanner/safe_per_line_utf8`: `640.18 µs` (`6.10 GiB/s`)

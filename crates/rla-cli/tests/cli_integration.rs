@@ -69,15 +69,25 @@ fn wrapped_command_passes_trailing_flags_through_untouched() {
     let dir = unique_temp_dir("cmd");
     let out_json = dir.join("cmd.json");
 
+    #[cfg(windows)]
+    let cmd_args = [
+        "--no-prompt",
+        "cmd",
+        "/C",
+        "echo E1212 06:00:00.123456 1 pod.go:1] CrashLoopBackOff&& exit 1",
+    ];
+    #[cfg(not(windows))]
+    let cmd_args = [
+        "--no-prompt",
+        "sh",
+        "-c",
+        "printf 'E1212 06:00:00.123456 1 pod.go:1] CrashLoopBackOff\\n'; exit 1",
+    ];
+
     let output = Command::new(bin_path())
         .args(["-o"])
         .arg(&out_json)
-        .args([
-            "--no-prompt",
-            "sh",
-            "-c",
-            "printf 'E1212 06:00:00.123456 1 pod.go:1] CrashLoopBackOff\\n'; exit 1",
-        ])
+        .args(cmd_args)
         .output()
         .expect("run wrapped command");
 
@@ -114,6 +124,31 @@ fn file_input_auto_detects_os_logs() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("[os]"));
     assert!(stdout.contains("systemd unit failed to start or crashed"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf16le_powershell_log_file_is_analyzed() {
+    let dir = unique_temp_dir("utf16le");
+    let log_file = dir.join("docker-pwsh.log");
+    let text = "api-1  | 2026-12-20T10:00:00Z ERROR bind: address already in use\r\n";
+    let mut bytes = vec![0xFFu8, 0xFEu8];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(&log_file, &bytes).expect("write utf16le log");
+
+    let output = Command::new(bin_path())
+        .args(["--no-color", "--no-prompt"])
+        .arg(&log_file)
+        .output()
+        .expect("run utf16le analysis");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[docker]"));
+    assert!(stdout.contains("Host port already allocated"));
 
     let _ = fs::remove_dir_all(&dir);
 }

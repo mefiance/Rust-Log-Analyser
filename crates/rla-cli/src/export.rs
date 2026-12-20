@@ -65,16 +65,70 @@ fn read_from_controlling_tty(out: &mut String) -> io::Result<bool> {
     prompt_and_read(&mut reader, out)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_from_controlling_tty(out: &mut String) -> io::Result<bool> {
+    let Ok(tty) = File::open("CONIN$") else {
+        return Ok(false);
+    };
+    let mut reader = BufReader::new(tty);
+    prompt_and_read(&mut reader, out)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_from_controlling_tty(_out: &mut String) -> io::Result<bool> {
     Ok(false)
 }
 
 fn expand_home_prefix(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
+    expand_home_prefix_with(raw, home_dir())
+}
+
+fn expand_home_prefix_with(raw: &str, home: Option<PathBuf>) -> PathBuf {
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"));
+    if let (Some(rest), Some(home)) = (rest, home) {
+        return home.join(rest);
     }
     PathBuf::from(raw)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    if let (Some(drive), Some(path)) = (
+        std::env::var_os("HOMEDRIVE").filter(|d| !d.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|p| !p.is_empty()),
+    ) {
+        let mut combined = drive;
+        combined.push(path);
+        return Some(PathBuf::from(combined));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::expand_home_prefix_with;
+
+    #[test]
+    fn expands_unix_and_windows_home_prefixes() {
+        let home = Some(PathBuf::from("home_base"));
+        assert_eq!(
+            expand_home_prefix_with("~/out.json", home.clone()),
+            PathBuf::from("home_base").join("out.json")
+        );
+        assert_eq!(
+            expand_home_prefix_with(r"~\out.json", home),
+            PathBuf::from("home_base").join("out.json")
+        );
+        assert_eq!(
+            expand_home_prefix_with("relative/out.json", None),
+            PathBuf::from("relative/out.json")
+        );
+    }
 }
