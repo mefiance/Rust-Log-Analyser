@@ -19,6 +19,11 @@ detect_target() {
     case "$os" in
         Darwin) os_part="apple-darwin" ;;
         Linux)  os_part="unknown-linux-gnu" ;;
+        MINGW*|MSYS*|CYGWIN*)
+            echo "Windows detected. Run the PowerShell installer instead:" >&2
+            echo "  irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" >&2
+            exit 1
+            ;;
         *)
             echo "Error: unsupported OS '$os'. Install via: cargo install --git https://github.com/$REPO rla-cli" >&2
             exit 1

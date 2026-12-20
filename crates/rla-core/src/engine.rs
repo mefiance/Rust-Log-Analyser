@@ -9,14 +9,15 @@ use crate::git;
 use crate::k3s;
 use crate::os;
 use crate::rules::{RuleSet, infer_severity_from_text};
-use crate::scan::{for_each_line_fast, split_newline_chunks, strip_ansi_cow};
+use crate::scan::{
+    for_each_line_fast, normalize_input_encoding, split_newline_chunks, strip_ansi_cow,
+};
 use crate::source::{LogSource, ParsedLine};
 use crate::summary::{ChunkAccumulator, FinalizeMeta, LogReport};
 
 const PARALLEL_THRESHOLD_BYTES: usize = 64 * 1024;
 static GENERIC_RULES: OnceLock<RuleSet> = OnceLock::new();
 
-/// Configuration for analyzing a log byte slice.
 #[derive(Debug, Clone)]
 pub struct AnalyzeOptions {
     pub source: LogSource,
@@ -42,21 +43,22 @@ impl Default for AnalyzeOptions {
     }
 }
 
-/// Analyzes raw log bytes using zero-copy SIMD scanning and parallel map-reduce.
 pub fn analyze_bytes(data: &[u8], options: &AnalyzeOptions) -> LogReport {
     let start = Instant::now();
-    let resolved_source = resolve_source(data, options);
+    let normalized = normalize_input_encoding(data);
+    let input = normalized.as_ref();
+    let resolved_source = resolve_source(input, options);
 
-    let use_single_thread = data.len() < PARALLEL_THRESHOLD_BYTES || options.threads == Some(1);
+    let use_single_thread = input.len() < PARALLEL_THRESHOLD_BYTES || options.threads == Some(1);
     let (accumulator, threads_used) = if use_single_thread {
-        (process_chunk(data, resolved_source), 1usize)
+        (process_chunk(input, resolved_source), 1usize)
     } else if let Some(requested_threads) = options.threads.filter(|&t| t > 1) {
         if let Ok(pool) = rayon::ThreadPoolBuilder::new()
             .num_threads(requested_threads)
             .build()
         {
             let target_chunks = requested_threads.saturating_mul(4).max(1);
-            let chunks = split_newline_chunks(data, target_chunks);
+            let chunks = split_newline_chunks(input, target_chunks);
             let accumulators: Vec<ChunkAccumulator> = pool.install(|| {
                 chunks
                     .into_par_iter()
@@ -65,12 +67,12 @@ pub fn analyze_bytes(data: &[u8], options: &AnalyzeOptions) -> LogReport {
             });
             (merge_in_order(accumulators), requested_threads)
         } else {
-            (process_chunk(data, resolved_source), 1usize)
+            (process_chunk(input, resolved_source), 1usize)
         }
     } else {
         let workers = rayon::current_num_threads().max(1);
         let target_chunks = workers.saturating_mul(4).max(1);
-        let chunks = split_newline_chunks(data, target_chunks);
+        let chunks = split_newline_chunks(input, target_chunks);
         let accumulators: Vec<ChunkAccumulator> = chunks
             .into_par_iter()
             .map(|chunk| process_chunk(chunk, resolved_source))

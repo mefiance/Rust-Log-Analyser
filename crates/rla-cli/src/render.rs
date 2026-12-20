@@ -2,7 +2,41 @@ use std::io::{self, Write};
 
 use rla_core::{HealthStatus, LogReport, Severity};
 
-/// Renders a concise, human-readable summary of `report` to `writer`.
+pub fn enable_ansi_support() -> bool {
+    #[cfg(not(windows))]
+    {
+        true
+    }
+    #[cfg(windows)]
+    {
+        const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+            fn GetConsoleMode(h_console_handle: *mut std::ffi::c_void, lp_mode: *mut u32) -> i32;
+            fn SetConsoleMode(h_console_handle: *mut std::ffi::c_void, dw_mode: u32) -> i32;
+        }
+        
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            if handle.is_null() || handle as isize == -1 {
+                return false;
+            }
+            let mut mode = 0u32;
+            if GetConsoleMode(handle, &mut mode) == 0 {
+                return std::env::var_os("WT_SESSION").is_some()
+                    || std::env::var_os("TERM").is_some();
+            }
+            if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+                return true;
+            }
+            SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+        }
+    }
+}
+
 pub fn render_report(
     report: &LogReport,
     use_color: bool,

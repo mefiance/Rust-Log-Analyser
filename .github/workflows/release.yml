@@ -25,6 +25,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
 
     steps:
       - name: Checkout repository
@@ -35,20 +39,42 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
         run: cargo build --release --locked --target ${{ matrix.target }} -p rla-cli
 
-      - name: Package tarball
+      - name: Build release binary (Windows, static CRT)
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rla-cli
+
+      - name: Package tarball (Unix)
+        if: runner.os != 'Windows'
         run: |
           tar -czf "rla-${{ matrix.target }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" \
             rla
 
-      - name: Upload artifact
+      - name: Package zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "target/${{ matrix.target }}/release/rla.exe" -DestinationPath "rla-${{ matrix.target }}.zip" -Force
+
+      - name: Upload artifact (Unix)
+        if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: rla-${{ matrix.target }}
           path: rla-${{ matrix.target }}.tar.gz
+
+      - name: Upload artifact (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rla-${{ matrix.target }}
+          path: rla-${{ matrix.target }}.zip
 
   release:
     name: Publish GitHub Release
@@ -65,7 +91,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         working-directory: dist
-        run: sha256sum rla-*.tar.gz > checksums.txt
+        run: sha256sum rla-*.tar.gz rla-*.zip > checksums.txt
 
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -73,4 +99,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/rla-*.tar.gz
+            dist/rla-*.zip
             dist/checksums.txt

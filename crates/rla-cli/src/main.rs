@@ -83,7 +83,7 @@ fn run() -> anyhow::Result<ExitCode> {
         ),
     };
 
-    let use_color = !cli.no_color && io::stdout().is_terminal();
+    let use_color = !cli.no_color && io::stdout().is_terminal() && render::enable_ansi_support();
     {
         let stdout = io::stdout();
         let mut writer = BufWriter::new(stdout.lock());

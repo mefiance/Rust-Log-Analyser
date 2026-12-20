@@ -6,14 +6,12 @@ use std::path::Path;
 use memchr::{memchr, memchr_iter};
 use memmap2::Mmap;
 
-/// Read-only input buffer backed either by a zero-copy memory map or an owned byte vector.
 pub enum MappedInput {
     Mmap(Mmap),
     Owned(Vec<u8>),
 }
 
 impl MappedInput {
-    /// Opens a file using `mmap` for non-empty regular files, falling back to `std::fs::read`.
     pub fn open_file(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let metadata = file.metadata()?;
@@ -46,9 +44,38 @@ impl AsRef<[u8]> for MappedInput {
     }
 }
 
-/// Splits `data` into up to `target_chunks` newline-aligned slices using SIMD byte search.
-///
-/// No log line is ever split across two chunks.
+pub fn normalize_input_encoding(data: &[u8]) -> Cow<'_, [u8]> {
+    if let Some(stripped) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return Cow::Borrowed(stripped);
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes);
+        let decoded: String = char::decode_utf16(units)
+            .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        return Cow::Owned(decoded.into_bytes());
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFE, 0xFF]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes);
+        let decoded: String = char::decode_utf16(units)
+            .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        return Cow::Owned(decoded.into_bytes());
+    }
+    Cow::Borrowed(data)
+}
+
+
 pub fn split_newline_chunks(data: &[u8], target_chunks: usize) -> Vec<&[u8]> {
     if data.is_empty() {
         return Vec::new();
@@ -87,10 +114,6 @@ pub fn split_newline_chunks(data: &[u8], target_chunks: usize) -> Vec<&[u8]> {
     chunks
 }
 
-/// Iterates over `\n`-terminated lines in `chunk` using SIMD UTF-8 pre-validation.
-///
-/// When `chunk` passes `simdutf8` validation as a single bulk check, line slices are converted
-/// without per-line UTF-8 re-scanning. Chunks with invalid UTF-8 fall back to lossy decoding.
 pub fn for_each_line_fast<F>(chunk: &[u8], mut visit: F)
 where
     F: FnMut(&str),
@@ -130,7 +153,6 @@ where
     for_each_line_lossy(chunk, visit);
 }
 
-/// Pure safe baseline line scanner (per-line `std::str::from_utf8`), retained for benchmarking.
 pub fn for_each_line_safe<F>(chunk: &[u8], mut visit: F)
 where
     F: FnMut(&str),
@@ -193,7 +215,6 @@ where
     }
 }
 
-/// Strips ANSI escape sequences without allocating when none are present.
 pub fn strip_ansi_cow(line: &str) -> Cow<'_, str> {
     let bytes = line.as_bytes();
     let Some(first_esc) = memchr(0x1B, bytes) else {
@@ -252,7 +273,8 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        MappedInput, for_each_line_fast, for_each_line_safe, split_newline_chunks, strip_ansi_cow,
+        MappedInput, for_each_line_fast, for_each_line_safe, normalize_input_encoding,
+        split_newline_chunks, strip_ansi_cow,
     };
 
     #[test]
@@ -326,5 +348,27 @@ mod tests {
         assert!(mapped_empty.as_bytes().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_input_encoding_handles_plain_and_bom_inputs() {
+        let plain = b"INFO ready\n";
+        assert!(matches!(normalize_input_encoding(plain), Cow::Borrowed(b) if b == plain));
+
+        let utf8_bom = b"\xEF\xBB\xBFINFO ready\n";
+        assert!(matches!(normalize_input_encoding(utf8_bom), Cow::Borrowed(b) if b == plain));
+
+        let text = "api-1 | ERROR bind: address already in use\r\n";
+        let mut utf16le = vec![0xFFu8, 0xFEu8];
+        for unit in text.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(normalize_input_encoding(&utf16le).as_ref(), text.as_bytes());
+
+        let mut utf16be = vec![0xFEu8, 0xFFu8];
+        for unit in text.encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(normalize_input_encoding(&utf16be).as_ref(), text.as_bytes());
     }
 }

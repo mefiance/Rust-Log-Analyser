@@ -4,16 +4,20 @@ use crate::rules::contains_ascii_ignore_case;
 use crate::scan::for_each_line_fast;
 use crate::source::LogSource;
 
-/// Infers log source from the wrapped command name and arguments.
 pub fn detect_from_command(cmd_args: &[String]) -> Option<LogSource> {
     let first = cmd_args.first()?;
-    let bin = Path::new(first)
-        .file_name()
-        .and_then(|s| s.to_str())
+    let bin = first
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or(first.as_str())
         .to_ascii_lowercase();
+    let normalized = bin
+        .strip_suffix(".exe")
+        .or_else(|| bin.strip_suffix(".cmd"))
+        .or_else(|| bin.strip_suffix(".bat"))
+        .unwrap_or(bin.as_str());
 
-    match bin.as_str() {
+    match normalized {
         "docker" | "docker-compose" | "podman" | "podman-compose" => Some(LogSource::Docker),
         "k3s" | "kubectl" | "crictl" | "helm" | "k9s" => Some(LogSource::K3s),
         "git" => Some(LogSource::Git),
@@ -27,7 +31,19 @@ pub fn detect_from_command(cmd_args: &[String]) -> Option<LogSource> {
                 Some(LogSource::Os)
             }
         }
-        "dmesg" | "apt" | "apt-get" | "dpkg" | "systemctl" | "service" | "ufw" => {
+        "powershell" | "pwsh" => {
+            let mentions_event_log = cmd_args.iter().any(|arg| {
+                let bytes = arg.as_bytes();
+                contains_ascii_ignore_case(bytes, b"get-winevent")
+                    || contains_ascii_ignore_case(bytes, b"get-eventlog")
+            });
+            if mentions_event_log {
+                Some(LogSource::Os)
+            } else {
+                None
+            }
+        }
+        "dmesg" | "apt" | "apt-get" | "dpkg" | "systemctl" | "service" | "ufw" | "wevtutil" => {
             Some(LogSource::Os)
         }
         _ => None,
@@ -36,7 +52,10 @@ pub fn detect_from_command(cmd_args: &[String]) -> Option<LogSource> {
 
 /// Infers log source from a log file path.
 pub fn detect_from_path(path: &Path) -> Option<LogSource> {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let lower = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     if lower.contains("k3s") || lower.contains("kubelet") || lower.contains("containerd") {
         return Some(LogSource::K3s);
     }
@@ -50,6 +69,10 @@ pub fn detect_from_path(path: &Path) -> Option<LogSource> {
         || lower.contains("apt/")
         || lower.contains("journal")
         || lower.contains("dmesg")
+        || lower.contains("eventlog")
+        || lower.contains("windowsupdate")
+        || lower.ends_with("cbs.log")
+        || lower.ends_with("setupact.log")
     {
         return Some(LogSource::Os);
     }
@@ -59,7 +82,6 @@ pub fn detect_from_path(path: &Path) -> Option<LogSource> {
     None
 }
 
-/// Scores the first 64 lines of raw log bytes to auto-detect the most likely domain.
 pub fn detect_from_content(data: &[u8]) -> LogSource {
     let sample_limit = data.len().min(32 * 1024);
     let sample = &data[..sample_limit];
@@ -184,8 +206,8 @@ fn looks_like_dmesg_prefix(line: &str) -> bool {
     close > 2
         && close < 20
         && b[1..close]
-            .iter()
-            .all(|&c| c.is_ascii_digit() || c == b' ' || c == b'.')
+        .iter()
+        .all(|&c| c.is_ascii_digit() || c == b' ' || c == b'.')
 }
 
 fn is_git_commit_header(line: &str) -> bool {
@@ -269,5 +291,49 @@ mod tests {
 
         let git = b"commit 9f8e7d6c5b4a32109876543210fedcba98765432\nAuthor: Dev <dev@example.com>\nDate: Mon Dec 12 2026\n\n    fix: build\n";
         assert_eq!(detect_from_content(git), LogSource::Git);
+    }
+
+    #[test]
+    fn windows_commands_and_backslash_paths_are_detected() {
+        assert_eq!(
+            detect_from_command(&[
+                r"C:\Program Files\Docker\Docker\resources\bin\docker.exe".into(),
+                "compose".into(),
+                "logs".into(),
+            ]),
+            Some(LogSource::Docker)
+        );
+        assert_eq!(
+            detect_from_command(&["docker-compose.cmd".into(), "logs".into()]),
+            Some(LogSource::Docker)
+        );
+        assert_eq!(
+            detect_from_command(&["kubectl.exe".into(), "logs".into(), "web".into()]),
+            Some(LogSource::K3s)
+        );
+        assert_eq!(
+            detect_from_command(&["git.exe".into(), "status".into()]),
+            Some(LogSource::Git)
+        );
+        assert_eq!(
+            detect_from_command(&["wevtutil.exe".into(), "qe".into(), "System".into()]),
+            Some(LogSource::Os)
+        );
+        assert_eq!(
+            detect_from_command(&[
+                "powershell.exe".into(),
+                "-Command".into(),
+                "Get-WinEvent -LogName System".into(),
+            ]),
+            Some(LogSource::Os)
+        );
+        assert_eq!(
+            detect_from_path(Path::new(r"C:\logs\apt\term.log")),
+            Some(LogSource::Os)
+        );
+        assert_eq!(
+            detect_from_path(Path::new(r"C:\Windows\Logs\CBS\CBS.log")),
+            Some(LogSource::Os)
+        );
     }
 }
