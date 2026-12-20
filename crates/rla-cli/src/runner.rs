@@ -11,12 +11,8 @@ pub struct CommandOutput {
 
 /// Runs `program` with `args`, draining stdout and stderr concurrently to avoid pipe deadlocks.
 pub fn run_command(program: &str, args: &[String]) -> anyhow::Result<CommandOutput> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to execute `{program}`"))?;
+    let mut child =
+        spawn_command(program, args).with_context(|| format!("failed to execute `{program}`"))?;
 
     let mut stdout = child
         .stdout
@@ -64,4 +60,59 @@ pub fn run_command(program: &str, args: &[String]) -> anyhow::Result<CommandOutp
         bytes,
         exit_code: status.code(),
     })
+}
+
+fn spawn_command(program: &str, args: &[String]) -> std::io::Result<std::process::Child> {
+    let initial = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    #[cfg(windows)]
+    {
+        if let Err(ref err) = initial
+            && err.kind() == std::io::ErrorKind::NotFound
+            && let Some(resolved) = resolve_windows_shim(program)
+        {
+            return Command::new(resolved)
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+        }
+    }
+
+    initial
+}
+
+#[cfg(windows)]
+fn resolve_windows_shim(program: &str) -> Option<std::path::PathBuf> {
+    use std::path::Path;
+
+    let prog_path = Path::new(program);
+    if prog_path.components().count() > 1 || prog_path.extension().is_some() {
+        return None;
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    let exts: Vec<String> = std::env::var_os("PATHEXT")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| {
+            s.split(';')
+                .filter(|e| !e.is_empty())
+                .map(|e| e.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_else(|| vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into()]);
+
+    for dir in std::env::split_paths(&path_var) {
+        for ext in &exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }

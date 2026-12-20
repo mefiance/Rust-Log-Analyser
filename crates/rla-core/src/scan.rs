@@ -46,6 +46,40 @@ impl AsRef<[u8]> for MappedInput {
     }
 }
 
+/// Normalizes leading UTF-8 BOM or UTF-16LE/BE BOM inputs into UTF-8 bytes.
+///
+/// Returns `Cow::Borrowed` in O(1) when the input is already plain UTF-8 or UTF-8 with BOM.
+pub fn normalize_input_encoding(data: &[u8]) -> Cow<'_, [u8]> {
+    if let Some(stripped) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return Cow::Borrowed(stripped);
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes);
+        let decoded: String = char::decode_utf16(units)
+            .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        return Cow::Owned(decoded.into_bytes());
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFE, 0xFF]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes);
+        let decoded: String = char::decode_utf16(units)
+            .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        return Cow::Owned(decoded.into_bytes());
+    }
+    Cow::Borrowed(data)
+}
+
 /// Splits `data` into up to `target_chunks` newline-aligned slices using SIMD byte search.
 ///
 /// No log line is ever split across two chunks.
@@ -252,7 +286,8 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        MappedInput, for_each_line_fast, for_each_line_safe, split_newline_chunks, strip_ansi_cow,
+        MappedInput, for_each_line_fast, for_each_line_safe, normalize_input_encoding,
+        split_newline_chunks, strip_ansi_cow,
     };
 
     #[test]
@@ -326,5 +361,27 @@ mod tests {
         assert!(mapped_empty.as_bytes().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_input_encoding_handles_plain_and_bom_inputs() {
+        let plain = b"INFO ready\n";
+        assert!(matches!(normalize_input_encoding(plain), Cow::Borrowed(b) if b == plain));
+
+        let utf8_bom = b"\xEF\xBB\xBFINFO ready\n";
+        assert!(matches!(normalize_input_encoding(utf8_bom), Cow::Borrowed(b) if b == plain));
+
+        let text = "api-1 | ERROR bind: address already in use\r\n";
+        let mut utf16le = vec![0xFFu8, 0xFEu8];
+        for unit in text.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(normalize_input_encoding(&utf16le).as_ref(), text.as_bytes());
+
+        let mut utf16be = vec![0xFEu8, 0xFFu8];
+        for unit in text.encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(normalize_input_encoding(&utf16be).as_ref(), text.as_bytes());
     }
 }
