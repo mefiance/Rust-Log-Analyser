@@ -18,7 +18,8 @@ pub fn enable_ansi_support() -> bool {
             fn GetConsoleMode(h_console_handle: *mut std::ffi::c_void, lp_mode: *mut u32) -> i32;
             fn SetConsoleMode(h_console_handle: *mut std::ffi::c_void, dw_mode: u32) -> i32;
         }
-        
+        // SAFETY: Standard Win32 kernel32 console API calls with valid handle checks and a
+        // properly aligned stack-allocated `u32` out-pointer for `GetConsoleMode`.
         unsafe {
             let handle = GetStdHandle(STD_OUTPUT_HANDLE);
             if handle.is_null() || handle as isize == -1 {
