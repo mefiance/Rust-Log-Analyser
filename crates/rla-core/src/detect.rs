@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::rules::contains_ascii_ignore_case;
-use crate::scan::for_each_line_fast;
+use crate::scan::{for_each_line_fast, strip_ansi_cow};
 use crate::source::LogSource;
 
 /// Infers log source from the wrapped command name and arguments.
@@ -22,6 +22,7 @@ pub fn detect_from_command(cmd_args: &[String]) -> Option<LogSource> {
         "docker" | "docker-compose" | "podman" | "podman-compose" => Some(LogSource::Docker),
         "k3s" | "kubectl" | "crictl" | "helm" | "k9s" => Some(LogSource::K3s),
         "git" => Some(LogSource::Git),
+        "terraform" | "tofu" | "terragrunt" | "tf" => Some(LogSource::Terraform),
         "journalctl" => {
             let mentions_k3s = cmd_args
                 .iter()
@@ -57,6 +58,16 @@ pub fn detect_from_path(path: &Path) -> Option<LogSource> {
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
+    if lower.contains("terraform")
+        || lower.contains("tofu")
+        || lower.contains("terragrunt")
+        || lower.ends_with("tf.log")
+        || lower.ends_with(".tfplan.log")
+        || lower.ends_with("tf-plan.log")
+        || lower.ends_with("tf-apply.log")
+    {
+        return Some(LogSource::Terraform);
+    }
     if lower.contains("k3s") || lower.contains("kubelet") || lower.contains("containerd") {
         return Some(LogSource::K3s);
     }
@@ -92,18 +103,49 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
     let mut k3s_score = 0u32;
     let mut os_score = 0u32;
     let mut git_score = 0u32;
+    let mut terraform_score = 0u32;
     let mut seen_lines = 0usize;
 
     for_each_line_fast(sample, |line| {
         if seen_lines >= 64 {
             return;
         }
-        let trimmed = line.trim();
+        let clean = strip_ansi_cow(line);
+        let trimmed = clean.trim();
         if trimmed.is_empty() {
             return;
         }
         seen_lines += 1;
         let b = trimmed.as_bytes();
+
+        // Terraform / OpenTofu signals.
+        if trimmed == "╷"
+            || trimmed == "╵"
+            || trimmed.starts_with("│ Error:")
+            || trimmed.starts_with("│ Warning:")
+        {
+            terraform_score += 5;
+        }
+        if contains_ascii_ignore_case(b, b"terraform")
+            || contains_ascii_ignore_case(b, b"opentofu")
+            || contains_ascii_ignore_case(b, b"terraform-provider-")
+            || trimmed.contains("\"@module\":\"terraform.ui\"")
+            || trimmed.contains("\"@module\": \"terraform.ui\"")
+            || (trimmed.starts_with("Plan: ") && trimmed.contains(" to add"))
+            || trimmed.starts_with("Apply complete! Resources:")
+            || trimmed.starts_with("Destroy complete! Resources:")
+            || trimmed.contains("Refreshing state...")
+            || trimmed.contains("Creation complete after")
+            || trimmed.contains("Modifications complete after")
+            || trimmed.contains("Destruction complete after")
+            || trimmed.contains("will be created")
+            || trimmed.contains("will be destroyed")
+            || trimmed.contains("will be updated in-place")
+            || trimmed.contains("must be replaced")
+            || contains_ascii_ignore_case(b, b"error acquiring the state lock")
+        {
+            terraform_score += 4;
+        }
 
         // Docker / Compose signals.
         if trimmed.contains("  | ") || trimmed.contains(" | ") {
@@ -160,12 +202,18 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
         }
     });
 
-    let max_score = docker_score.max(k3s_score).max(os_score).max(git_score);
+    let max_score = docker_score
+        .max(k3s_score)
+        .max(os_score)
+        .max(git_score)
+        .max(terraform_score);
     if max_score < 3 {
         return LogSource::Generic;
     }
     if k3s_score == max_score {
         LogSource::K3s
+    } else if terraform_score == max_score {
+        LogSource::Terraform
     } else if docker_score == max_score {
         LogSource::Docker
     } else if git_score == max_score {
@@ -337,5 +385,43 @@ mod tests {
             detect_from_path(Path::new(r"C:\Windows\Logs\CBS\CBS.log")),
             Some(LogSource::Os)
         );
+    }
+
+    #[test]
+    fn terraform_commands_paths_and_content_are_detected() {
+        assert_eq!(
+            detect_from_command(&["terraform".into(), "plan".into()]),
+            Some(LogSource::Terraform)
+        );
+        assert_eq!(
+            detect_from_command(&["terraform.exe".into(), "apply".into()]),
+            Some(LogSource::Terraform)
+        );
+        assert_eq!(
+            detect_from_command(&["tofu".into(), "plan".into()]),
+            Some(LogSource::Terraform)
+        );
+        assert_eq!(
+            detect_from_command(&["terragrunt".into(), "run-all".into(), "plan".into()]),
+            Some(LogSource::Terraform)
+        );
+        assert_eq!(
+            detect_from_path(Path::new("/tmp/prod.tfplan.log")),
+            Some(LogSource::Terraform)
+        );
+        assert_eq!(
+            detect_from_path(Path::new(r"C:\logs\terraform-apply.log")),
+            Some(LogSource::Terraform)
+        );
+
+        let cli =
+            b"  # aws_instance.web will be created\nPlan: 1 to add, 0 to change, 0 to destroy.\n";
+        assert_eq!(detect_from_content(cli), LogSource::Terraform);
+
+        let ansi = b"\x1b[31m\xe2\x94\x82 Error: Error acquiring the state lock\x1b[0m\n";
+        assert_eq!(detect_from_content(ansi), LogSource::Terraform);
+
+        let json = br#"{"@level":"info","@message":"Terraform 1.9.8","@module":"terraform.ui","type":"version"}"#;
+        assert_eq!(detect_from_content(json), LogSource::Terraform);
     }
 }

@@ -17,6 +17,8 @@ pub enum LogSource {
     Os,
     /// Git commit logs and operational Git CLI output.
     Git,
+    /// Terraform, OpenTofu, and Terragrunt CLI/JSON logs.
+    Terraform,
     /// Fallback parser when no specific domain signature is detected.
     Generic,
 }
@@ -30,6 +32,7 @@ impl LogSource {
             Self::K3s => "k3s",
             Self::Os => "os",
             Self::Git => "git",
+            Self::Terraform => "terraform",
             Self::Generic => "generic",
         }
     }
@@ -51,9 +54,10 @@ impl FromStr for LogSource {
             "k3s" | "k8s" | "kubernetes" => Ok(Self::K3s),
             "os" | "linux" | "ubuntu" | "systemd" | "syslog" => Ok(Self::Os),
             "git" => Ok(Self::Git),
+            "terraform" | "tf" | "tofu" | "opentofu" | "terragrunt" => Ok(Self::Terraform),
             "generic" => Ok(Self::Generic),
             other => Err(format!(
-                "unknown log source '{other}'; expected auto, docker, k3s, os, git, or generic"
+                "unknown log source '{other}'; expected auto, docker, k3s, os, git, terraform, or generic"
             )),
         }
     }
@@ -131,6 +135,11 @@ mod tests {
         assert_eq!("ubuntu".parse::<LogSource>(), Ok(LogSource::Os));
         assert_eq!("compose".parse::<LogSource>(), Ok(LogSource::Docker));
         assert_eq!("git".parse::<LogSource>(), Ok(LogSource::Git));
+        assert_eq!("terraform".parse::<LogSource>(), Ok(LogSource::Terraform));
+        assert_eq!("tf".parse::<LogSource>(), Ok(LogSource::Terraform));
+        assert_eq!("tofu".parse::<LogSource>(), Ok(LogSource::Terraform));
+        assert_eq!("opentofu".parse::<LogSource>(), Ok(LogSource::Terraform));
+        assert_eq!("terragrunt".parse::<LogSource>(), Ok(LogSource::Terraform));
         assert!("unknown".parse::<LogSource>().is_err());
     }
 }

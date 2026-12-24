@@ -14,6 +14,7 @@ use crate::scan::{
 };
 use crate::source::{LogSource, ParsedLine};
 use crate::summary::{ChunkAccumulator, FinalizeMeta, LogReport};
+use crate::terraform;
 
 const PARALLEL_THRESHOLD_BYTES: usize = 64 * 1024;
 static GENERIC_RULES: OnceLock<RuleSet> = OnceLock::new();
@@ -123,6 +124,9 @@ fn process_chunk(chunk: &[u8], source: LogSource) -> ChunkAccumulator {
     for_each_line_fast(chunk, |raw_line| {
         let clean = strip_ansi_cow(raw_line);
         let parsed = parse_for_source(source, clean.as_ref());
+        if source == LogSource::Terraform {
+            acc.ingest_terraform(clean.as_ref(), &parsed);
+        }
         acc.ingest(parsed, rules);
     });
 
@@ -135,6 +139,7 @@ fn rules_for(source: LogSource) -> &'static RuleSet {
         LogSource::K3s => k3s::rules(),
         LogSource::Os => os::rules(),
         LogSource::Git => git::rules(),
+        LogSource::Terraform => terraform::rules(),
         LogSource::Generic | LogSource::Auto => {
             GENERIC_RULES.get_or_init(|| RuleSet::compile(&[], &[]))
         }
@@ -147,6 +152,7 @@ fn parse_for_source(source: LogSource, line: &str) -> ParsedLine<'_> {
         LogSource::K3s => k3s::parse_line(line),
         LogSource::Os => os::parse_line(line),
         LogSource::Git => git::parse_line(line),
+        LogSource::Terraform => terraform::parse_line(line),
         LogSource::Generic | LogSource::Auto => ParsedLine {
             timestamp: None,
             component: None,
@@ -217,5 +223,72 @@ api-1  | 2026-12-12T06:00:03Z INFO GET /healthz 200 OK\n";
         assert!(report.findings.is_empty());
         assert_eq!(report.main_events.len(), 2);
         assert_eq!(report.stats.collapsed_noise_lines, 2);
+    }
+
+    #[test]
+    fn terraform_multithreaded_analysis_is_deterministic() {
+        let mut payload = String::with_capacity(300 * 1024);
+        for i in 0..6000 {
+            match i % 8 {
+                0 => payload.push_str("  # aws_instance.web must be replaced\n"),
+                1 => payload.push_str("aws_instance.web: Creation complete after 12s [id=i-1]\n"),
+                2 => payload.push_str("  # google_storage_bucket.old will be destroyed\n"),
+                3 => {
+                    payload.push_str("google_storage_bucket.old: Destruction complete after 30s\n")
+                }
+                4 => payload.push_str("│ Error: Error acquiring the state lock\n"),
+                5 => payload.push_str("│   ID:        a1b2c3d4-e5f6-7890-abcd-ef1234567890\n"),
+                _ => payload.push_str("aws_instance.web: Still creating... [10s elapsed]\n"),
+            }
+        }
+        assert!(payload.len() > 256 * 1024);
+
+        let single = analyze_bytes(
+            payload.as_bytes(),
+            &AnalyzeOptions {
+                source: LogSource::Terraform,
+                threads: Some(1),
+                ..AnalyzeOptions::default()
+            },
+        );
+        let multi = analyze_bytes(
+            payload.as_bytes(),
+            &AnalyzeOptions {
+                source: LogSource::Terraform,
+                threads: Some(4),
+                ..AnalyzeOptions::default()
+            },
+        );
+
+        assert_eq!(single.stats.threads_used, 1);
+        assert_eq!(multi.stats.threads_used, 4);
+        assert_eq!(single.health, multi.health);
+        assert_eq!(single.findings, multi.findings);
+        assert_eq!(single.unknown_errors, multi.unknown_errors);
+        assert_eq!(single.main_events, multi.main_events);
+        assert_eq!(single.terraform, multi.terraform);
+        assert!(single.terraform.is_some());
+    }
+
+    #[test]
+    fn terraform_detailed_exitcode_2_with_plan_changes_is_healthy() {
+        let logs = "\
+Terraform v1.9.8\n\
+  # aws_s3_bucket.data will be created\n\
+Plan: 1 to add, 0 to change, 0 to destroy.\n";
+
+        let report = analyze_bytes(
+            logs.as_bytes(),
+            &AnalyzeOptions {
+                exit_code: Some(2),
+                ..AnalyzeOptions::default()
+            },
+        );
+
+        assert_eq!(report.source, LogSource::Terraform);
+        assert_eq!(report.health, HealthStatus::Healthy);
+        let tf = report.terraform.expect("terraform analytics");
+        assert!(tf.has_plan_changes());
+        assert_eq!(tf.changes.to_add, 1);
     }
 }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rules::{ErrorRule, RuleSet, normalize_fingerprint, truncate_sample};
 use crate::source::{HealthStatus, LogSource, ParsedLine, Severity};
+use crate::terraform::{TerraformAccumulator, TerraformAnalytics};
 
 const SAMPLE_MAX_BYTES: usize = 200;
 
@@ -19,6 +20,8 @@ pub struct LogReport {
     pub findings: Vec<Finding>,
     pub unknown_errors: Vec<UnknownErrorGroup>,
     pub main_events: Vec<MainEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terraform: Option<TerraformAnalytics>,
 }
 
 /// Quantitative counters and performance telemetry for the analyzed log stream.
@@ -87,6 +90,7 @@ pub struct ChunkAccumulator {
     findings: HashMap<&'static str, FindingBuilder>,
     unknown_errors: HashMap<String, UnknownErrorBuilder>,
     events: HashMap<String, EventBuilder>,
+    terraform: Option<TerraformAccumulator>,
 }
 
 struct FindingBuilder {
@@ -131,6 +135,13 @@ pub struct FinalizeMeta {
 }
 
 impl ChunkAccumulator {
+    /// Extracts Terraform/OpenTofu plan, apply, lock, drift, and timing analytics from a line.
+    pub fn ingest_terraform(&mut self, clean_line: &str, parsed: &ParsedLine<'_>) {
+        self.terraform
+            .get_or_insert_with(TerraformAccumulator::default)
+            .ingest_line(clean_line, parsed);
+    }
+
     /// Ingests a single zero-copy parsed line into this thread-local accumulator.
     pub fn ingest(&mut self, parsed: ParsedLine<'_>, rules: &RuleSet) {
         self.total_lines += 1;
@@ -321,6 +332,13 @@ impl ChunkAccumulator {
                 }
             }
         }
+
+        if let Some(other_tf) = other.terraform {
+            match &mut self.terraform {
+                Some(existing) => existing.merge(other_tf),
+                None => self.terraform = Some(other_tf),
+            }
+        }
     }
 
     /// Finalizes the merged accumulator into a sorted, serializable `LogReport`.
@@ -401,7 +419,14 @@ impl ChunkAccumulator {
 
         let has_error_finding = findings.iter().any(|f| f.severity >= Severity::Error);
         let has_warn_finding = findings.iter().any(|f| f.severity == Severity::Warning);
-        let non_zero_exit = meta.exit_code.is_some_and(|code| code != 0);
+        let has_state_lock = findings.iter().any(|f| f.id == "tf_state_lock");
+        let terraform = self.terraform.and_then(|acc| acc.finalize(has_state_lock));
+        let detailed_plan_exit = meta.source == LogSource::Terraform
+            && meta.exit_code == Some(2)
+            && terraform
+                .as_ref()
+                .is_some_and(TerraformAnalytics::has_plan_changes);
+        let non_zero_exit = meta.exit_code.is_some_and(|code| code != 0) && !detailed_plan_exit;
 
         let health = if has_error_finding || self.error_lines > 0 || non_zero_exit {
             HealthStatus::Broken
@@ -435,6 +460,7 @@ impl ChunkAccumulator {
             findings,
             unknown_errors,
             main_events,
+            terraform,
         }
     }
 
