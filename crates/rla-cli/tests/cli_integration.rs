@@ -152,3 +152,101 @@ fn utf16le_powershell_log_file_is_analyzed() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn terraform_stdin_plan_and_lock_exports_analytics_json() {
+    let dir = unique_temp_dir("tf-stdin");
+    let out_json = dir.join("tf.json");
+
+    let mut child = Command::new(bin_path())
+        .args(["--no-color", "--no-prompt", "-o"])
+        .arg(&out_json)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin piped");
+        stdin
+            .write_all(
+                "Terraform v1.9.8\n\
+                 Note: Objects have changed outside of Terraform\n\
+                   # aws_instance.web must be replaced\n\
+                 Plan: 1 to add, 0 to change, 1 to destroy.\n\
+                 │ Error: Error acquiring the state lock\n\
+                 │   ID:        a1b2c3d4-e5f6-7890-abcd-ef1234567890\n"
+                    .as_bytes(),
+            )
+            .expect("write terraform stdin");
+    }
+
+    let output = child.wait_with_output().expect("wait rla");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[terraform]"));
+    assert!(stdout.contains("Terraform Analytics:"));
+    assert!(stdout.contains("Terraform state lock could not be acquired"));
+
+    let parsed: LogReport =
+        serde_json::from_str(&fs::read_to_string(&out_json).expect("read tf json"))
+            .expect("valid LogReport JSON");
+    assert_eq!(parsed.source, LogSource::Terraform);
+    assert_eq!(parsed.health, HealthStatus::Broken);
+    assert_eq!(parsed.findings[0].id, "tf_state_lock");
+    let tf = parsed.terraform.expect("terraform analytics present");
+    assert_eq!(tf.version.as_deref(), Some("1.9.8"));
+    assert!(tf.drift_detected);
+    assert_eq!(
+        tf.state_lock_id.as_deref(),
+        Some("a1b2c3d4-e5f6-7890-abcd-ef1234567890")
+    );
+    assert_eq!(tf.changes.to_replace, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terraform_json_log_file_extracts_analytics() {
+    let dir = unique_temp_dir("tf-json-file");
+    let log_file = dir.join("terraform-apply.log");
+    fs::write(
+        &log_file,
+        concat!(
+            r#"{"@level":"info","@message":"Terraform 1.9.8","@module":"terraform.ui","terraform":"1.9.8","type":"version"}"#,
+            "\n",
+            r#"{"@level":"info","@message":"aws_vpc.main: Creation complete after 45s","@module":"terraform.ui","hook":{"resource":{"addr":"aws_vpc.main"},"action":"create","elapsed_seconds":45},"type":"apply_complete"}"#,
+            "\n",
+            r#"{"@level":"info","@message":"Apply complete! Resources: 1 added, 0 changed, 0 destroyed.","@module":"terraform.ui","changes":{"add":1,"change":0,"remove":0,"import":0,"operation":"apply"},"type":"change_summary"}"#,
+            "\n"
+        ),
+    )
+    .expect("write terraform json log");
+
+    let out_json = dir.join("report.json");
+    let output = Command::new(bin_path())
+        .args(["--no-color", "--no-prompt", "-o"])
+        .arg(&out_json)
+        .arg(&log_file)
+        .output()
+        .expect("run terraform file analysis");
+
+    assert!(output.status.success());
+    let parsed: LogReport =
+        serde_json::from_str(&fs::read_to_string(&out_json).expect("read report json"))
+            .expect("valid LogReport JSON");
+    assert_eq!(parsed.source, LogSource::Terraform);
+    assert_eq!(parsed.health, HealthStatus::Healthy);
+    let tf = parsed.terraform.expect("terraform analytics present");
+    assert_eq!(tf.changes.added, 1);
+    assert_eq!(tf.slowest_resources[0].address, "aws_vpc.main");
+    assert_eq!(tf.slowest_resources[0].duration_secs, 45);
+
+    let _ = fs::remove_dir_all(&dir);
+}

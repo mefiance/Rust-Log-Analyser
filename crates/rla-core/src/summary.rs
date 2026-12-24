@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::rules::{ErrorRule, RuleSet, normalize_fingerprint, truncate_sample};
 use crate::source::{HealthStatus, LogSource, ParsedLine, Severity};
+use crate::terraform::{ParsedTerraformLine, TerraformAccumulator, TerraformAnalytics};
 
 const SAMPLE_MAX_BYTES: usize = 200;
 
-/// Full structured report produced by `rla`, suitable for terminal rendering and JSON export.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogReport {
     pub schema_version: u32,
@@ -19,9 +19,10 @@ pub struct LogReport {
     pub findings: Vec<Finding>,
     pub unknown_errors: Vec<UnknownErrorGroup>,
     pub main_events: Vec<MainEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terraform: Option<TerraformAnalytics>,
 }
 
-/// Quantitative counters and performance telemetry for the analyzed log stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReportStats {
     pub total_lines: usize,
@@ -36,7 +37,6 @@ pub struct ReportStats {
     pub throughput_mb_s: f64,
 }
 
-/// Matched known error/warning signature with root cause and common remediation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub id: String,
@@ -51,7 +51,6 @@ pub struct Finding {
     pub sample_line: String,
 }
 
-/// Deduplicated group of errors or warnings that did not match a curated rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownErrorGroup {
     pub severity: Severity,
@@ -63,7 +62,6 @@ pub struct UnknownErrorGroup {
     pub sample_line: String,
 }
 
-/// Condensed routine milestone event extracted from healthy log lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MainEvent {
     pub category: String,
@@ -75,7 +73,37 @@ pub struct MainEvent {
     pub sample_line: Option<String>,
 }
 
-/// Lock-free, thread-local accumulator merged deterministically after parallel chunk processing.
+#[derive(Default)]
+pub enum DomainAccumulator {
+    #[default]
+    None,
+    Terraform(Box<TerraformAccumulator>),
+}
+
+impl DomainAccumulator {
+    pub fn for_source(source: LogSource) -> Self {
+        match source {
+            LogSource::Terraform => Self::Terraform(Box::default()),
+            _ => Self::None,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        match (self, other) {
+            (Self::Terraform(existing), Self::Terraform(incoming)) => existing.merge(*incoming),
+            (slot @ Self::None, incoming @ Self::Terraform(_)) => *slot = incoming,
+            (_, Self::None) => {}
+        }
+    }
+
+    fn finalize_terraform(self, has_state_lock_finding: bool) -> Option<TerraformAnalytics> {
+        match self {
+            Self::Terraform(acc) => acc.finalize(has_state_lock_finding),
+            Self::None => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ChunkAccumulator {
     total_lines: usize,
@@ -87,6 +115,7 @@ pub struct ChunkAccumulator {
     findings: HashMap<&'static str, FindingBuilder>,
     unknown_errors: HashMap<String, UnknownErrorBuilder>,
     events: HashMap<String, EventBuilder>,
+    domain: DomainAccumulator,
 }
 
 struct FindingBuilder {
@@ -119,7 +148,6 @@ struct EventBuilder {
     sample_line: Option<String>,
 }
 
-/// Metadata passed when finalizing a merged [`ChunkAccumulator`] into a [`LogReport`].
 pub struct FinalizeMeta {
     pub source: LogSource,
     pub command: Option<String>,
@@ -131,7 +159,24 @@ pub struct FinalizeMeta {
 }
 
 impl ChunkAccumulator {
-    /// Ingests a single zero-copy parsed line into this thread-local accumulator.
+    pub fn for_source(source: LogSource) -> Self {
+        Self {
+            domain: DomainAccumulator::for_source(source),
+            ..Self::default()
+        }
+    }
+
+    pub fn ingest_terraform(&mut self, line: &ParsedTerraformLine<'_>) {
+        match &mut self.domain {
+            DomainAccumulator::Terraform(acc) => acc.ingest(line),
+            DomainAccumulator::None => {
+                let mut acc = Box::new(TerraformAccumulator::default());
+                acc.ingest(line);
+                self.domain = DomainAccumulator::Terraform(acc);
+            }
+        }
+    }
+
     pub fn ingest(&mut self, parsed: ParsedLine<'_>, rules: &RuleSet) {
         self.total_lines += 1;
         if parsed.raw.trim().is_empty() {
@@ -253,7 +298,6 @@ impl ChunkAccumulator {
         self.collapsed_noise_lines += 1;
     }
 
-    /// Merges a subsequent chunk accumulator into `self` preserving chronological order.
     pub fn merge(&mut self, other: Self) {
         self.total_lines += other.total_lines;
         self.non_empty_lines += other.non_empty_lines;
@@ -321,9 +365,10 @@ impl ChunkAccumulator {
                 }
             }
         }
+
+        self.domain.merge(other.domain);
     }
 
-    /// Finalizes the merged accumulator into a sorted, serializable `LogReport`.
     pub fn finalize(self, meta: FinalizeMeta) -> LogReport {
         let mut findings: Vec<Finding> = self
             .findings
@@ -401,7 +446,14 @@ impl ChunkAccumulator {
 
         let has_error_finding = findings.iter().any(|f| f.severity >= Severity::Error);
         let has_warn_finding = findings.iter().any(|f| f.severity == Severity::Warning);
-        let non_zero_exit = meta.exit_code.is_some_and(|code| code != 0);
+        let has_state_lock = findings.iter().any(|f| f.id == "tf_state_lock");
+        let terraform = self.domain.finalize_terraform(has_state_lock);
+        let detailed_plan_exit = meta.source == LogSource::Terraform
+            && meta.exit_code == Some(2)
+            && terraform
+                .as_ref()
+                .is_some_and(TerraformAnalytics::has_plan_changes);
+        let non_zero_exit = meta.exit_code.is_some_and(|code| code != 0) && !detailed_plan_exit;
 
         let health = if has_error_finding || self.error_lines > 0 || non_zero_exit {
             HealthStatus::Broken
@@ -435,6 +487,7 @@ impl ChunkAccumulator {
             findings,
             unknown_errors,
             main_events,
+            terraform,
         }
     }
 

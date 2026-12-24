@@ -2,9 +2,44 @@ use std::io::{self, Write};
 
 use rla_core::{HealthStatus, LogReport, Severity};
 
-/// Enables ANSI virtual terminal escape processing on Windows 10/11 consoles.
-///
-/// Always returns `true` on non-Windows targets.
+use crate::render_terraform::render_terraform_analytics;
+
+pub struct Palette {
+    pub bold: &'static str,
+    pub dim: &'static str,
+    pub reset: &'static str,
+    pub red: &'static str,
+    pub yellow: &'static str,
+    pub green: &'static str,
+    pub cyan: &'static str,
+}
+
+impl Palette {
+    fn new(use_color: bool) -> Self {
+        if use_color {
+            Self {
+                bold: "\x1b[1m",
+                dim: "\x1b[2m",
+                reset: "\x1b[0m",
+                red: "\x1b[31m",
+                yellow: "\x1b[33m",
+                green: "\x1b[32m",
+                cyan: "\x1b[36m",
+            }
+        } else {
+            Self {
+                bold: "",
+                dim: "",
+                reset: "",
+                red: "",
+                yellow: "",
+                green: "",
+                cyan: "",
+            }
+        }
+    }
+}
+
 pub fn enable_ansi_support() -> bool {
     #[cfg(not(windows))]
     {
@@ -42,21 +77,22 @@ pub fn enable_ansi_support() -> bool {
     }
 }
 
-/// Renders a concise, human-readable summary of `report` to `writer`.
 pub fn render_report(
     report: &LogReport,
     use_color: bool,
     writer: &mut impl Write,
 ) -> io::Result<()> {
     let color = use_color && std::env::var_os("NO_COLOR").is_none();
-
-    let (bold, dim, reset, red, yellow, green, cyan) = if color {
-        (
-            "\x1b[1m", "\x1b[2m", "\x1b[0m", "\x1b[31m", "\x1b[33m", "\x1b[32m", "\x1b[36m",
-        )
-    } else {
-        ("", "", "", "", "", "", "")
-    };
+    let palette = Palette::new(color);
+    let (bold, dim, reset, red, yellow, green, cyan) = (
+        palette.bold,
+        palette.dim,
+        palette.reset,
+        palette.red,
+        palette.yellow,
+        palette.green,
+        palette.cyan,
+    );
 
     let health_color = match report.health {
         HealthStatus::Healthy => green,
@@ -94,6 +130,10 @@ pub fn render_report(
             "s"
         }
     )?;
+
+    if let Some(tf) = &report.terraform {
+        render_terraform_analytics(tf, &palette, writer)?;
+    }
 
     if !report.findings.is_empty() {
         writeln!(writer)?;
@@ -197,5 +237,23 @@ fn severity_color<'a>(sev: Severity, red: &'a str, yellow: &'a str, cyan: &'a st
         Severity::Critical | Severity::Error => red,
         Severity::Warning => yellow,
         Severity::Info | Severity::Debug => cyan,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rla_core::{AnalyzeOptions, analyze_bytes};
+
+    use super::render_report;
+
+    #[test]
+    fn omits_terraform_section_for_non_terraform_reports() {
+        let logs = "api-1  | 2026-12-12T06:00:00Z INFO server listening on 0.0.0.0:8080\n";
+        let report = analyze_bytes(logs.as_bytes(), &AnalyzeOptions::default());
+        let mut buf = Vec::new();
+        render_report(&report, false, &mut buf).expect("render report");
+        let output = String::from_utf8(buf).expect("utf8 output");
+
+        assert!(!output.contains("Terraform Analytics:"));
     }
 }
