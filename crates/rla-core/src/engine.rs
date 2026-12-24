@@ -19,7 +19,6 @@ use crate::terraform;
 const PARALLEL_THRESHOLD_BYTES: usize = 64 * 1024;
 static GENERIC_RULES: OnceLock<RuleSet> = OnceLock::new();
 
-/// Configuration for analyzing a log byte slice.
 #[derive(Debug, Clone)]
 pub struct AnalyzeOptions {
     pub source: LogSource,
@@ -45,7 +44,6 @@ impl Default for AnalyzeOptions {
     }
 }
 
-/// Analyzes raw log bytes using zero-copy SIMD scanning and parallel map-reduce.
 pub fn analyze_bytes(data: &[u8], options: &AnalyzeOptions) -> LogReport {
     let start = Instant::now();
     let normalized = normalize_input_encoding(data);
@@ -118,16 +116,19 @@ fn merge_in_order(accumulators: Vec<ChunkAccumulator>) -> ChunkAccumulator {
 }
 
 fn process_chunk(chunk: &[u8], source: LogSource) -> ChunkAccumulator {
-    let mut acc = ChunkAccumulator::default();
+    let mut acc = ChunkAccumulator::for_source(source);
     let rules = rules_for(source);
 
     for_each_line_fast(chunk, |raw_line| {
         let clean = strip_ansi_cow(raw_line);
-        let parsed = parse_for_source(source, clean.as_ref());
         if source == LogSource::Terraform {
-            acc.ingest_terraform(clean.as_ref(), &parsed);
+            let detailed = terraform::parse_line_detailed(clean.as_ref());
+            acc.ingest_terraform(&detailed);
+            acc.ingest(detailed.parsed, rules);
+        } else {
+            let parsed = parse_for_source(source, clean.as_ref());
+            acc.ingest(parsed, rules);
         }
-        acc.ingest(parsed, rules);
     });
 
     acc
