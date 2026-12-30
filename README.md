@@ -11,7 +11,7 @@ Fast, multithreaded DevOps log interpreter written in Rust (Edition 2024), follo
 ### One-line install (Windows 10 & 11 — PowerShell, no Rust required)
 
 ```powershell
-irm https://raw.githubusercontent.com/mefiance/Rust-Log-Analyser/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/mefiance/rla/main/install.ps1 | iex
 ```
 
 Downloads the prebuilt statically linked `rla.exe` (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`), verifies its SHA-256 checksum against `checksums.txt`, installs it to `%LOCALAPPDATA%\Programs\rla\bin`, and adds that directory to your User `PATH`. Override the tag or install directory with `$env:RLA_VERSION` or `$env:RLA_INSTALL_DIR`.
@@ -19,7 +19,7 @@ Downloads the prebuilt statically linked `rla.exe` (`x86_64-pc-windows-msvc` or 
 ### One-line install (macOS & Linux — no Rust required)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mefiance/Rust-Log-Analyser/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mefiance/rla/main/install.sh | sh
 ```
 
 *(Git Bash / MSYS2 users on Windows are directed to use `install.ps1` in PowerShell above.)*
@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/mefiance/Rust-Log-Analyser/main/ins
 ### Install with Cargo
 
 ```bash
-cargo install --git https://github.com/mefiance/Rust-Log-Analyser rla-cli
+cargo install --git https://github.com/mefiance/rla rla-cli
 ```
 
 ### Build from source
