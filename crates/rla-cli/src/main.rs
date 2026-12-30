@@ -1,8 +1,10 @@
+mod ci;
 mod cli;
 mod config;
 mod export;
 mod render;
 mod render_helm;
+mod render_markdown;
 mod render_terraform;
 mod runner;
 mod shell_init;
@@ -17,7 +19,7 @@ use rla_core::{
     AnalyzeOptions, LogSource, MappedInput, analyze_bytes, detect_from_command, detect_from_path,
 };
 
-use cli::Cli;
+use cli::{Cli, OutputFormat};
 use config::RlaConfig;
 
 enum InputSource {
@@ -37,11 +39,20 @@ enum InputSource {
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
+        Err(err) if is_broken_pipe(&err) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("rla error: {err:#}");
-            ExitCode::from(1)
+            let _ = writeln!(io::stderr(), "rla error: {err:#}");
+            ExitCode::from(ci::EXIT_RUNTIME_ERROR)
         }
     }
+}
+
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe)
+    })
 }
 
 fn run() -> anyhow::Result<ExitCode> {
@@ -61,16 +72,23 @@ fn run() -> anyhow::Result<ExitCode> {
 
     let threads = cli.threads.or(cfg.threads);
     let max_events = cli.max_events.or(cfg.max_events).unwrap_or(15);
-    let no_color = cli.no_color || cfg.no_color;
-    let no_prompt = cli.no_prompt || cfg.no_prompt;
+    let no_color = cli.no_color || cli.ci || cfg.no_color;
+    let no_prompt = cli.no_prompt || cli.ci || cfg.no_prompt;
 
     let Some(input) = resolve_input(&cli)? else {
-        eprintln!("Usage:");
-        eprintln!("  rla docker compose logs --tail 50");
-        eprintln!("  kubectl logs my-pod | rla");
-        eprintln!("  rla /var/log/syslog -o report.json");
-        eprintln!("  rla setup                          # opt-in shell automation");
-        return Ok(ExitCode::from(2));
+        let _ = writeln!(io::stderr(), "Usage:");
+        let _ = writeln!(io::stderr(), "  rla docker compose logs --tail 50");
+        let _ = writeln!(io::stderr(), "  kubectl logs my-pod | rla");
+        let _ = writeln!(io::stderr(), "  rla /var/log/syslog -o report.json");
+        let _ = writeln!(
+            io::stderr(),
+            "  rla --ci --fail-on error kubectl logs api-pod"
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "  rla setup                          # opt-in shell automation"
+        );
+        return Ok(ExitCode::from(ci::EXIT_USAGE_ERROR));
     };
 
     let report = match &input {
@@ -106,22 +124,50 @@ fn run() -> anyhow::Result<ExitCode> {
         ),
     };
 
+    let threshold = ci::effective_threshold(cli.ci, cli.fail_on);
+    let gate_eval =
+        (cli.ci || cli.fail_on.is_some()).then(|| ci::evaluate_gate(&report, threshold));
+
     let use_color = !no_color && io::stdout().is_terminal() && render::enable_ansi_support();
-    {
+    let render_res: io::Result<()> = {
         let stdout = io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
-        render::render_report(&report, use_color, &mut writer)?;
-        writer.flush()?;
+        match cli.format {
+            OutputFormat::Text => render::render_report(&report, use_color, &mut writer),
+            OutputFormat::Markdown => {
+                let md = render_markdown::render_markdown_report(
+                    &report,
+                    gate_eval.as_ref(),
+                    ci::DEFAULT_SUMMARY_CAP,
+                );
+                writer.write_all(md.as_bytes())
+            }
+        }
+        .and_then(|()| writer.flush())
+    };
+    if let Err(err) = render_res
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(err.into());
     }
+
+    ci::write_step_summary(
+        &report,
+        gate_eval.as_ref(),
+        cli.summary_out.as_deref(),
+        cli.ci,
+    )?;
 
     if let Some(out_path) = &cli.out {
         export::write_json_report(&report, out_path)?;
-        println!("Saved JSON report to {}", out_path.display());
+        let _ = writeln!(io::stdout(), "Saved JSON report to {}", out_path.display());
     } else {
         export::maybe_prompt_json_export(&report, no_prompt)?;
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(ExitCode::from(
+        gate_eval.map_or(ci::EXIT_OK, |g| g.exit_code),
+    ))
 }
 
 fn resolve_input(cli: &Cli) -> anyhow::Result<Option<InputSource>> {

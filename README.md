@@ -121,6 +121,25 @@ rla init fish --all | source    # fish
 
 Wrappers only intercept non-streaming interactive log commands (`docker logs`, `docker compose logs`, `kubectl logs`, `helm`, non-interactive `terraform`). Pipes, `-f`/`--follow`, and `RLA_BYPASS=1 <cmd>` always bypass straight to the real command.
 
+### 6. CI/CD Gate & GitHub Actions Step Summaries (`--ci`)
+
+Use `--ci` (or `--fail-on`) in CI pipelines to fail builds on log errors, disable colors/prompts, and append a collapsible Markdown root-cause card to `$GITHUB_STEP_SUMMARY` (capped safely below GitHub's 1 MiB limit):
+
+```yaml
+- name: Analyze deploy logs
+  run: rla --ci --fail-on error kubectl logs -l app=api --tail=500
+```
+
+For GitLab CI or local reports, pass `--summary-out <PATH>` and/or `--format markdown`.
+
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | Success (or issues below `--fail-on` threshold; default when `--ci`/`--fail-on` is omitted) |
+| `1` | Runtime error |
+| `2` | Usage error (no input provided) |
+| `3` | CI gate failed (`critical` or `error` threshold reached) |
+| `4` | CI gate failed (`warning` threshold reached with no errors) |
+
 ---
 
 ## CLI Flags
@@ -136,6 +155,10 @@ Place `rla` flags **before** the wrapped command:
 | `--max-events <N>` | `15` | Maximum condensed healthy milestone events to display |
 | `--no-color` | `false` | Disable ANSI colors (also respects `NO_COLOR`) |
 | `--no-prompt` | `false` | Skip the interactive JSON export prompt |
+| `--ci` | `false` | Enable CI mode (no color/prompt, default `--fail-on error`, append `$GITHUB_STEP_SUMMARY`) |
+| `--fail-on <SEVERITY>` | *(none)* | Exit non-zero when issues reach `critical`, `error`, `warning` (`warn`), or `never` (`none`) |
+| `--summary-out <PATH>` | *(none)* | Write a Markdown summary card to `<PATH>` |
+| `--format <FORMAT>` | `text` | Stdout report format: `text` or `markdown` |
 | `-h, --help` / `-V, --version` | — | Print help or version |
 
 ---
