@@ -3,28 +3,20 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// Supported DevOps log domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogSource {
-    /// Automatically infer source from command, path, or log content.
     Auto,
-    /// Docker Engine and Docker Compose logs.
     Docker,
-    /// k3s, Kubernetes, containerd, and kubectl logs.
     K3s,
-    /// Linux / Ubuntu OS logs (syslog, journald, dmesg, apt, dpkg, systemd).
     Os,
-    /// Git commit logs and operational Git CLI output.
     Git,
-    /// Terraform, OpenTofu, and Terragrunt CLI/JSON logs.
     Terraform,
-    /// Fallback parser when no specific domain signature is detected.
+    Helm,
     Generic,
 }
 
 impl LogSource {
-    /// Returns the lowercase canonical name for display and JSON output.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -33,6 +25,7 @@ impl LogSource {
             Self::Os => "os",
             Self::Git => "git",
             Self::Terraform => "terraform",
+            Self::Helm => "helm",
             Self::Generic => "generic",
         }
     }
@@ -55,15 +48,15 @@ impl FromStr for LogSource {
             "os" | "linux" | "ubuntu" | "systemd" | "syslog" => Ok(Self::Os),
             "git" => Ok(Self::Git),
             "terraform" | "tf" | "tofu" | "opentofu" | "terragrunt" => Ok(Self::Terraform),
+            "helm" | "helmfile" | "chart" => Ok(Self::Helm),
             "generic" => Ok(Self::Generic),
             other => Err(format!(
-                "unknown log source '{other}'; expected auto, docker, k3s, os, git, terraform, or generic"
+                "unknown log source '{other}'; expected auto, docker, k3s, os, git, terraform, helm, or generic"
             )),
         }
     }
 }
 
-/// Ordered severity levels from lowest (`Debug`) to highest (`Critical`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -75,7 +68,6 @@ pub enum Severity {
 }
 
 impl Severity {
-    /// Returns an uppercase label for terminal rendering.
     pub fn label(self) -> &'static str {
         match self {
             Self::Critical => "CRITICAL",
@@ -87,7 +79,6 @@ impl Severity {
     }
 }
 
-/// Overall system health inferred from the analyzed log stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HealthStatus {
@@ -97,7 +88,6 @@ pub enum HealthStatus {
 }
 
 impl HealthStatus {
-    /// Returns a concise status badge for terminal output.
     pub fn label(self) -> &'static str {
         match self {
             Self::Healthy => "OK",
@@ -107,7 +97,6 @@ impl HealthStatus {
     }
 }
 
-/// Zero-copy view of a parsed log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedLine<'a> {
     pub timestamp: Option<&'a str>,
@@ -140,6 +129,9 @@ mod tests {
         assert_eq!("tofu".parse::<LogSource>(), Ok(LogSource::Terraform));
         assert_eq!("opentofu".parse::<LogSource>(), Ok(LogSource::Terraform));
         assert_eq!("terragrunt".parse::<LogSource>(), Ok(LogSource::Terraform));
+        assert_eq!("helm".parse::<LogSource>(), Ok(LogSource::Helm));
+        assert_eq!("helmfile".parse::<LogSource>(), Ok(LogSource::Helm));
+        assert_eq!("chart".parse::<LogSource>(), Ok(LogSource::Helm));
         assert!("unknown".parse::<LogSource>().is_err());
     }
 }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::helm::{HelmAccumulator, HelmAnalytics, ParsedHelmLine};
 use crate::rules::{ErrorRule, RuleSet, normalize_fingerprint, truncate_sample};
 use crate::source::{HealthStatus, LogSource, ParsedLine, Severity};
 use crate::terraform::{ParsedTerraformLine, TerraformAccumulator, TerraformAnalytics};
@@ -21,6 +22,8 @@ pub struct LogReport {
     pub main_events: Vec<MainEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terraform: Option<TerraformAnalytics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helm: Option<HelmAnalytics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,12 +81,14 @@ pub enum DomainAccumulator {
     #[default]
     None,
     Terraform(Box<TerraformAccumulator>),
+    Helm(Box<HelmAccumulator>),
 }
 
 impl DomainAccumulator {
     pub fn for_source(source: LogSource) -> Self {
         match source {
             LogSource::Terraform => Self::Terraform(Box::default()),
+            LogSource::Helm => Self::Helm(Box::default()),
             _ => Self::None,
         }
     }
@@ -91,15 +96,21 @@ impl DomainAccumulator {
     fn merge(&mut self, other: Self) {
         match (self, other) {
             (Self::Terraform(existing), Self::Terraform(incoming)) => existing.merge(*incoming),
-            (slot @ Self::None, incoming @ Self::Terraform(_)) => *slot = incoming,
+            (Self::Helm(existing), Self::Helm(incoming)) => existing.merge(*incoming),
+            (slot @ Self::None, incoming) => *slot = incoming,
             (_, Self::None) => {}
+            _ => {}
         }
     }
 
-    fn finalize_terraform(self, has_state_lock_finding: bool) -> Option<TerraformAnalytics> {
+    fn finalize(
+        self,
+        has_state_lock_finding: bool,
+    ) -> (Option<TerraformAnalytics>, Option<HelmAnalytics>) {
         match self {
-            Self::Terraform(acc) => acc.finalize(has_state_lock_finding),
-            Self::None => None,
+            Self::Terraform(acc) => (acc.finalize(has_state_lock_finding), None),
+            Self::Helm(acc) => (None, acc.finalize()),
+            Self::None => (None, None),
         }
     }
 }
@@ -174,6 +185,19 @@ impl ChunkAccumulator {
                 acc.ingest(line);
                 self.domain = DomainAccumulator::Terraform(acc);
             }
+            DomainAccumulator::Helm(_) => {}
+        }
+    }
+
+    pub fn ingest_helm(&mut self, line: &ParsedHelmLine<'_>) {
+        match &mut self.domain {
+            DomainAccumulator::Helm(acc) => acc.ingest(line),
+            DomainAccumulator::None => {
+                let mut acc = Box::new(HelmAccumulator::default());
+                acc.ingest(line);
+                self.domain = DomainAccumulator::Helm(acc);
+            }
+            DomainAccumulator::Terraform(_) => {}
         }
     }
 
@@ -447,7 +471,7 @@ impl ChunkAccumulator {
         let has_error_finding = findings.iter().any(|f| f.severity >= Severity::Error);
         let has_warn_finding = findings.iter().any(|f| f.severity == Severity::Warning);
         let has_state_lock = findings.iter().any(|f| f.id == "tf_state_lock");
-        let terraform = self.domain.finalize_terraform(has_state_lock);
+        let (terraform, helm) = self.domain.finalize(has_state_lock);
         let detailed_plan_exit = meta.source == LogSource::Terraform
             && meta.exit_code == Some(2)
             && terraform
@@ -488,6 +512,7 @@ impl ChunkAccumulator {
             unknown_errors,
             main_events,
             terraform,
+            helm,
         }
     }
 
