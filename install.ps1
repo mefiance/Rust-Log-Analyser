@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 # Ensure TLS 1.2 on Windows 10 PowerShell 5.1.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$Repo = "mefiance/Rust-Log-Analyser"
+$Repo = "mefiance/rla"
 $BinName = "rla.exe"
 $Version = if ($env:RLA_VERSION) { $env:RLA_VERSION } else { "latest" }
 $InstallDir = if ($env:RLA_INSTALL_DIR) {

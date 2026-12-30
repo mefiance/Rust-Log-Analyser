@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="mefiance/Rust-Log-Analyser"
+REPO="mefiance/rla"
 BIN_NAME="rla"
 VERSION="${RLA_VERSION:-latest}"
 
