@@ -1,0 +1,14 @@
+[package]
+name = "fvr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast parallel config file verifier (hygiene, YAML, Dockerfile)"
+
+[dependencies]
+anyhow.workspace = true
+rayon.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "fvr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cargo-style pre-commit config verifier CLI"
+
+[[bin]]
+name = "fvr"
+path = "src/main.rs"
+
+[dependencies]
+fvr-core = { path = "../fvr-core" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
