@@ -2,6 +2,7 @@ use std::io::{self, Write};
 
 use rla_core::{HealthStatus, LogReport, Severity};
 
+use crate::render_helm::render_helm_analytics;
 use crate::render_terraform::render_terraform_analytics;
 
 pub struct Palette {
@@ -133,6 +134,10 @@ pub fn render_report(
 
     if let Some(tf) = &report.terraform {
         render_terraform_analytics(tf, &palette, writer)?;
+    }
+
+    if let Some(helm) = &report.helm {
+        render_helm_analytics(helm, &palette, writer)?;
     }
 
     if !report.findings.is_empty() {

@@ -6,6 +6,7 @@ use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use crate::detect::detect_from_content;
 use crate::docker;
 use crate::git;
+use crate::helm;
 use crate::k3s;
 use crate::os;
 use crate::rules::{RuleSet, infer_severity_from_text};
@@ -121,13 +122,21 @@ fn process_chunk(chunk: &[u8], source: LogSource) -> ChunkAccumulator {
 
     for_each_line_fast(chunk, |raw_line| {
         let clean = strip_ansi_cow(raw_line);
-        if source == LogSource::Terraform {
-            let detailed = terraform::parse_line_detailed(clean.as_ref());
-            acc.ingest_terraform(&detailed);
-            acc.ingest(detailed.parsed, rules);
-        } else {
-            let parsed = parse_for_source(source, clean.as_ref());
-            acc.ingest(parsed, rules);
+        match source {
+            LogSource::Terraform => {
+                let detailed = terraform::parse_line_detailed(clean.as_ref());
+                acc.ingest_terraform(&detailed);
+                acc.ingest(detailed.parsed, rules);
+            }
+            LogSource::Helm => {
+                let detailed = helm::parse_line_detailed(clean.as_ref());
+                acc.ingest_helm(&detailed);
+                acc.ingest(detailed.parsed, rules);
+            }
+            _ => {
+                let parsed = parse_for_source(source, clean.as_ref());
+                acc.ingest(parsed, rules);
+            }
         }
     });
 
@@ -141,6 +150,7 @@ fn rules_for(source: LogSource) -> &'static RuleSet {
         LogSource::Os => os::rules(),
         LogSource::Git => git::rules(),
         LogSource::Terraform => terraform::rules(),
+        LogSource::Helm => helm::rules(),
         LogSource::Generic | LogSource::Auto => {
             GENERIC_RULES.get_or_init(|| RuleSet::compile(&[], &[]))
         }
@@ -154,6 +164,7 @@ fn parse_for_source(source: LogSource, line: &str) -> ParsedLine<'_> {
         LogSource::Os => os::parse_line(line),
         LogSource::Git => git::parse_line(line),
         LogSource::Terraform => terraform::parse_line(line),
+        LogSource::Helm => helm::parse_line(line),
         LogSource::Generic | LogSource::Auto => ParsedLine {
             timestamp: None,
             component: None,
@@ -291,5 +302,49 @@ Plan: 1 to add, 0 to change, 0 to destroy.\n";
         let tf = report.terraform.expect("terraform analytics");
         assert!(tf.has_plan_changes());
         assert_eq!(tf.changes.to_add, 1);
+    }
+
+    #[test]
+    fn helm_multithreaded_analysis_is_deterministic() {
+        let mut payload = String::with_capacity(300 * 1024);
+        for i in 0..6000 {
+            match i % 6 {
+                0 => payload.push_str("client.go:142: [debug] creating 2 resource(s)\n"),
+                1 => payload.push_str(
+                    "hooks.go:167: [debug] executing 1 pre-upgrade hooks for db-migrate\n",
+                ),
+                2 => payload
+                    .push_str("Error: UPGRADE FAILED: failed pre-upgrade: job db-migrate failed\n"),
+                3 => payload.push_str("Release \"api\" has been upgraded. Happy Helming!\n"),
+                _ => payload.push_str("wait.go:99: [debug] not ready: pod api-0\n"),
+            }
+        }
+        assert!(payload.len() > 256 * 1024);
+
+        let single = analyze_bytes(
+            payload.as_bytes(),
+            &AnalyzeOptions {
+                source: LogSource::Helm,
+                threads: Some(1),
+                ..AnalyzeOptions::default()
+            },
+        );
+        let multi = analyze_bytes(
+            payload.as_bytes(),
+            &AnalyzeOptions {
+                source: LogSource::Helm,
+                threads: Some(4),
+                ..AnalyzeOptions::default()
+            },
+        );
+
+        assert_eq!(single.stats.threads_used, 1);
+        assert_eq!(multi.stats.threads_used, 4);
+        assert_eq!(single.health, multi.health);
+        assert_eq!(single.findings, multi.findings);
+        assert_eq!(single.unknown_errors, multi.unknown_errors);
+        assert_eq!(single.main_events, multi.main_events);
+        assert_eq!(single.helm, multi.helm);
+        assert!(single.helm.is_some());
     }
 }

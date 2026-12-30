@@ -1,6 +1,7 @@
 mod cli;
 mod export;
 mod render;
+mod render_helm;
 mod render_terraform;
 mod runner;
 

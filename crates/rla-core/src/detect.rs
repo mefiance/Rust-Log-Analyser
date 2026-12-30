@@ -4,7 +4,6 @@ use crate::rules::contains_ascii_ignore_case;
 use crate::scan::{for_each_line_fast, strip_ansi_cow};
 use crate::source::LogSource;
 
-/// Infers log source from the wrapped command name and arguments.
 pub fn detect_from_command(cmd_args: &[String]) -> Option<LogSource> {
     let first = cmd_args.first()?;
     let bin = first
@@ -20,7 +19,8 @@ pub fn detect_from_command(cmd_args: &[String]) -> Option<LogSource> {
 
     match normalized {
         "docker" | "docker-compose" | "podman" | "podman-compose" => Some(LogSource::Docker),
-        "k3s" | "kubectl" | "crictl" | "helm" | "k9s" => Some(LogSource::K3s),
+        "k3s" | "kubectl" | "crictl" | "k9s" => Some(LogSource::K3s),
+        "helm" | "helmfile" => Some(LogSource::Helm),
         "git" => Some(LogSource::Git),
         "terraform" | "tofu" | "terragrunt" | "tf" => Some(LogSource::Terraform),
         "journalctl" => {
@@ -52,7 +52,6 @@ pub fn detect_from_command(cmd_args: &[String]) -> Option<LogSource> {
     }
 }
 
-/// Infers log source from a log file path.
 pub fn detect_from_path(path: &Path) -> Option<LogSource> {
     let lower = path
         .to_string_lossy()
@@ -67,6 +66,9 @@ pub fn detect_from_path(path: &Path) -> Option<LogSource> {
         || lower.ends_with("tf-apply.log")
     {
         return Some(LogSource::Terraform);
+    }
+    if lower.contains("helm") || lower.contains("helmfile") {
+        return Some(LogSource::Helm);
     }
     if lower.contains("k3s") || lower.contains("kubelet") || lower.contains("containerd") {
         return Some(LogSource::K3s);
@@ -94,7 +96,6 @@ pub fn detect_from_path(path: &Path) -> Option<LogSource> {
     None
 }
 
-/// Scores the first 64 lines of raw log bytes to auto-detect the most likely domain.
 pub fn detect_from_content(data: &[u8]) -> LogSource {
     let sample_limit = data.len().min(32 * 1024);
     let sample = &data[..sample_limit];
@@ -104,6 +105,7 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
     let mut os_score = 0u32;
     let mut git_score = 0u32;
     let mut terraform_score = 0u32;
+    let mut helm_score = 0u32;
     let mut seen_lines = 0usize;
 
     for_each_line_fast(sample, |line| {
@@ -118,7 +120,6 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
         seen_lines += 1;
         let b = trimmed.as_bytes();
 
-        // Terraform / OpenTofu signals.
         if trimmed == "╷"
             || trimmed == "╵"
             || trimmed.starts_with("│ Error:")
@@ -147,7 +148,6 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
             terraform_score += 4;
         }
 
-        // Docker / Compose signals.
         if trimmed.contains("  | ") || trimmed.contains(" | ") {
             docker_score += 3;
         }
@@ -159,7 +159,28 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
             docker_score += 3;
         }
 
-        // k3s / Kubernetes signals.
+        if contains_ascii_ignore_case(b, b"error: installation failed:")
+            || contains_ascii_ignore_case(b, b"error: upgrade failed:")
+            || contains_ascii_ignore_case(b, b"error: rollback failed:")
+            || contains_ascii_ignore_case(b, b"error: uninstall failed:")
+            || contains_ascii_ignore_case(b, b"happy helming!")
+            || contains_ascii_ignore_case(b, b"chart(s) linted")
+            || contains_ascii_ignore_case(b, b"yaml parse error on ")
+            || contains_ascii_ignore_case(b, b"sh.helm.release.v1.")
+            || contains_ascii_ignore_case(b, b"has been rolled back due to atomic being set")
+            || contains_ascii_ignore_case(b, b"does not exist. installing it now")
+            || contains_ascii_ignore_case(b, b"has been upgraded")
+            || contains_ascii_ignore_case(b, b"upgrading release=")
+            || contains_ascii_ignore_case(b, b"comparing release=")
+            || contains_ascii_ignore_case(b, b"syncing release=")
+            || (trimmed.contains(".go:") && trimmed.contains(": [debug] "))
+            || trimmed.starts_with("STATUS: deployed")
+            || trimmed.starts_with("STATUS: pending-")
+            || trimmed.starts_with("REVISION: ")
+        {
+            helm_score += 4;
+        }
+
         if looks_like_klog_prefix(trimmed) {
             k3s_score += 4;
         }
@@ -174,7 +195,6 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
             k3s_score += 4;
         }
 
-        // Git signals.
         if is_git_commit_header(trimmed)
             || is_git_oneline(trimmed)
             || trimmed.starts_with("Author:")
@@ -186,7 +206,6 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
             git_score += 4;
         }
 
-        // OS (Linux / Ubuntu / systemd / apt / dmesg) signals.
         if looks_like_syslog_prefix(trimmed) || looks_like_dmesg_prefix(trimmed) {
             os_score += 3;
         }
@@ -206,11 +225,14 @@ pub fn detect_from_content(data: &[u8]) -> LogSource {
         .max(k3s_score)
         .max(os_score)
         .max(git_score)
-        .max(terraform_score);
+        .max(terraform_score)
+        .max(helm_score);
     if max_score < 3 {
         return LogSource::Generic;
     }
-    if k3s_score == max_score {
+    if helm_score == max_score {
+        LogSource::Helm
+    } else if k3s_score == max_score {
         LogSource::K3s
     } else if terraform_score == max_score {
         LogSource::Terraform
@@ -423,5 +445,38 @@ mod tests {
 
         let json = br#"{"@level":"info","@message":"Terraform 1.9.8","@module":"terraform.ui","type":"version"}"#;
         assert_eq!(detect_from_content(json), LogSource::Terraform);
+    }
+
+    #[test]
+    fn helm_commands_paths_and_content_are_detected() {
+        assert_eq!(
+            detect_from_command(&["helm".into(), "upgrade".into(), "api".into()]),
+            Some(LogSource::Helm)
+        );
+        assert_eq!(
+            detect_from_command(&["helm.exe".into(), "lint".into(), ".".into()]),
+            Some(LogSource::Helm)
+        );
+        assert_eq!(
+            detect_from_command(&["helmfile".into(), "apply".into()]),
+            Some(LogSource::Helm)
+        );
+        assert_eq!(
+            detect_from_path(Path::new("/tmp/helm-upgrade.log")),
+            Some(LogSource::Helm)
+        );
+        assert_eq!(
+            detect_from_path(Path::new(r"C:\logs\helmfile-sync.log")),
+            Some(LogSource::Helm)
+        );
+
+        let upgrade = b"Release \"api\" has been upgraded. Happy Helming!\nSTATUS: deployed\n";
+        assert_eq!(detect_from_content(upgrade), LogSource::Helm);
+
+        let debug = b"client.go:142: [debug] creating 3 resource(s)\n";
+        assert_eq!(detect_from_content(debug), LogSource::Helm);
+
+        let helmfile = b"Upgrading release=payments, chart=charts/payments, namespace=prod\n";
+        assert_eq!(detect_from_content(helmfile), LogSource::Helm);
     }
 }

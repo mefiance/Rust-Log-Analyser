@@ -8,11 +8,11 @@ use rla_core::LogSource;
 #[command(
     name = "rla",
     version,
-    about = "RLA (Rust Log Analyser) — fast multithreaded log interpreter for Docker, k3s, Linux/Ubuntu OS, Git, and Terraform/OpenTofu",
-    after_help = "Examples:\n  rla docker compose logs --tail 50\n  kubectl logs my-pod | rla\n  rla terraform plan\n  terraform apply -json | rla\n  rla /var/log/syslog -o report.json\n  rla -s git git log -n 20"
+    about = "RLA (Rust Log Analyser) — fast multithreaded log interpreter for Docker, k3s, Linux/Ubuntu OS, Git, Terraform/OpenTofu, and Helm/Helmfile",
+    after_help = "Examples:\n  rla docker compose logs --tail 50\n  kubectl logs my-pod | rla\n  rla helm upgrade --install my-api ./chart --debug\n  rla terraform plan\n  terraform apply -json | rla\n  rla /var/log/syslog -o report.json\n  rla -s git git log -n 20"
 )]
 pub struct Cli {
-    /// Override log source auto-detection (auto, docker, k3s, os, git, terraform, generic).
+    /// Override log source auto-detection (auto, docker, k3s, os, git, terraform, helm, generic).
     #[arg(short, long, default_value = "auto")]
     pub source: LogSource,
 

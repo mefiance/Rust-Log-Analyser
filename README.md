@@ -2,7 +2,7 @@
 
 Fast, multithreaded DevOps log interpreter written in Rust (Edition 2024), following the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html).
 
-**`rla`** turns noisy logs from **Docker / Compose**, **k3s / Kubernetes**, **Linux / Ubuntu OS** (`syslog`, `journalctl`, `dmesg`, `apt`/`dpkg`, `systemd`), **Git**, and **Terraform / OpenTofu** into plain-English error root causes + common fixes, condenses healthy `OK` logs into a short milestone timeline, and optionally exports structured JSON. Supports **macOS, Linux, and Windows 10 & 11** (`x86_64` and `ARM64`).
+**`rla`** turns noisy logs from **Docker / Compose**, **k3s / Kubernetes**, **Linux / Ubuntu OS** (`syslog`, `journalctl`, `dmesg`, `apt`/`dpkg`, `systemd`), **Git**, **Terraform / OpenTofu**, and **Helm / Helmfile** into plain-English error root causes + common fixes, condenses healthy `OK` logs into a short milestone timeline, and optionally exports structured JSON. Supports **macOS, Linux, and Windows 10 & 11** (`x86_64` and `ARM64`).
 
 ---
 
@@ -55,6 +55,7 @@ rla dmesg
 rla git log -n 20
 rla git push origin main
 rla terraform plan
+rla helm upgrade --install my-api ./chart --debug
 ```
 
 ### 2. Pipe from `stdin`
@@ -109,7 +110,7 @@ Place `rla` flags **before** the wrapped command:
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-s, --source <TYPE>` | `auto` | Force domain parser: `auto`, `docker` (`compose`), `k3s` (`k8s`, `kubernetes`), `os` (`linux`, `ubuntu`, `systemd`, `syslog`), `git`, `terraform` (`tf`, `tofu`, `opentofu`, `terragrunt`), or `generic` |
+| `-s, --source <TYPE>` | `auto` | Force domain parser: `auto`, `docker` (`compose`), `k3s` (`k8s`, `kubernetes`), `os` (`linux`, `ubuntu`, `systemd`, `syslog`), `git`, `terraform` (`tf`, `tofu`, `opentofu`, `terragrunt`), `helm` (`helmfile`, `chart`), or `generic` |
 | `-f, --file <PATH>` | *(none)* | Explicitly read one or more log files (repeatable) |
 | `-o, --out <PATH>` | *(none)* | Write full structured JSON report to `<PATH>` without prompting |
 | `-t, --threads <N>` | All CPU cores | Override Rayon worker thread count |
@@ -127,6 +128,7 @@ Place `rla` flags **before** the wrapped command:
 - **Linux / Ubuntu OS (`os`)**: Parses BSD `syslog`, ISO `journalctl`, `dmesg`, and `apt`/`dpkg`. Detects kernel OOM killer, `ENOSPC`, storage I/O / read-only remounts, failed `systemd` units, SSH/PAM auth failures, `apt`/`dpkg` locks and broken dependencies, segfaults, network/DNS link failures, AppArmor/permission denials, and `EMFILE` open-file limits; collapses routine CRON/PAM housekeeping.
 - **Git (`git`)**: Parses `git log` commits (`commit <sha>` and `--oneline`) and operational errors (`fatal:`, `error:`, `warning:`). Detects merge/rebase conflicts, non-fast-forward rejections, SSH/HTTPS auth failures, stale `.git/index.lock`, dirty working tree collisions, detached `HEAD`, unrelated histories, declined hooks, large-file/RPC errors, and bad revisions.
 - **Terraform / OpenTofu (`terraform`)**: Parses CLI text, box-drawing diagnostics (`│ Error:`), `TF_LOG` streams, and `-json` NDJSON output. Detects state locks (with lock ID extraction and `force-unlock` hint), state corruption/version mismatch, provider crashes, cloud auth expiration, IAM/403 errors, missing `init`/lockfile drift, HCL syntax/config errors, dependency cycles, 409/404 conflicts, throttling/quotas, timeouts, dependency violations, drift, and deprecations. Extracts structured plan/apply change counts, destructive (`destroy`/`replace`) actions, provider breakdowns, errored resources, and slowest resource timings; treats `terraform plan -detailed-exitcode` (`exit 2`) with clean changes as healthy and suppresses false positives inside HCL diff blocks.
+- **Helm / Helmfile (`helm`)**: Parses CLI release output, `--debug` logs (`*.go:line: [debug]`), `helm lint`, and `helmfile` output. Detects stuck release locks (`pending-*`), 1 MiB Secret limit errors, unreachable cluster/auth failures, `--atomic` rollbacks, `--wait` timeouts, Go template `nil` pointers, YAML parse errors, resource ownership conflicts, immutable field patches, missing CRDs/APIs, `values.schema.json` failures, failed hooks, OCI/repo auth errors, and missing dependencies. Extracts structured operation, release, namespace, revision, status, chart version, wait timeout, resource deltas, lint counts, hook events, and failed template paths.
 
 ---
 

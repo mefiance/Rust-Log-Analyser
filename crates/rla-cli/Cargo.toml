@@ -3,7 +3,7 @@ name = "rla-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "RLA (Rust Log Analyser) — fast multithreaded CLI log interpreter for Docker, k3s, Linux/Ubuntu OS, and Git"
+description = "RLA (Rust Log Analyser) — fast multithreaded CLI log interpreter for Docker, k3s, Linux/Ubuntu OS, Git, Terraform/OpenTofu, and Helm/Helmfile"
 
 [[bin]]
 name = "rla"

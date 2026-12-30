@@ -250,3 +250,103 @@ fn terraform_json_log_file_extracts_analytics() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn helm_stdin_upgrade_and_atomic_rollback_exports_analytics_json() {
+    let dir = unique_temp_dir("helm-stdin");
+    let out_json = dir.join("helm.json");
+
+    let mut child = Command::new(bin_path())
+        .args(["--no-color", "--no-prompt", "-o"])
+        .arg(&out_json)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin piped");
+        stdin
+            .write_all(
+                "Error: UPGRADE FAILED: template: api/templates/ingress.yaml:18:24: nil pointer evaluating interface {}.secret\n\
+                 Error: release api failed, and has been rolled back due to atomic being set\n\
+                 NAME: api\n\
+                 NAMESPACE: prod\n\
+                 REVISION: 9\n"
+                    .as_bytes(),
+            )
+            .expect("write helm stdin");
+    }
+
+    let output = child.wait_with_output().expect("wait rla");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[helm]"));
+    assert!(stdout.contains("Helm Analytics:"));
+    assert!(stdout.contains("Helm release failed and was automatically rolled back"));
+
+    let parsed: LogReport =
+        serde_json::from_str(&fs::read_to_string(&out_json).expect("read helm json"))
+            .expect("valid LogReport JSON");
+    assert_eq!(parsed.source, LogSource::Helm);
+    assert_eq!(parsed.health, HealthStatus::Broken);
+    let helm = parsed.helm.expect("helm analytics present");
+    assert!(helm.atomic_rollback);
+    assert_eq!(helm.release.as_deref(), Some("api"));
+    assert_eq!(helm.namespace.as_deref(), Some("prod"));
+    assert_eq!(helm.revision, Some(9));
+    assert_eq!(
+        helm.failed_templates,
+        vec!["api/templates/ingress.yaml:18:24"]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn helm_debug_log_file_extracts_analytics() {
+    let dir = unique_temp_dir("helm-file");
+    let log_file = dir.join("helm-upgrade.log");
+    fs::write(
+        &log_file,
+        concat!(
+            "upgrade.go:144: [debug] Original chart version: \"3.2.0\"\n",
+            "client.go:142: [debug] creating 4 resource(s)\n",
+            "client.go:298: [debug] Patch Deployment \"web\" in namespace default\n",
+            "Release \"web\" has been upgraded. Happy Helming!\n",
+            "NAME: web\n",
+            "NAMESPACE: default\n",
+            "STATUS: deployed\n",
+            "REVISION: 12\n"
+        ),
+    )
+    .expect("write helm log");
+
+    let out_json = dir.join("report.json");
+    let output = Command::new(bin_path())
+        .args(["--no-color", "--no-prompt", "-o"])
+        .arg(&out_json)
+        .arg(&log_file)
+        .output()
+        .expect("run helm file analysis");
+
+    assert!(output.status.success());
+    let parsed: LogReport =
+        serde_json::from_str(&fs::read_to_string(&out_json).expect("read report json"))
+            .expect("valid LogReport JSON");
+    assert_eq!(parsed.source, LogSource::Helm);
+    assert_eq!(parsed.health, HealthStatus::Healthy);
+    let helm = parsed.helm.expect("helm analytics present");
+    assert_eq!(helm.chart_version.as_deref(), Some("3.2.0"));
+    assert_eq!(helm.resources_created, 4);
+    assert_eq!(helm.resources_updated, 1);
+    assert_eq!(helm.revision, Some(12));
+
+    let _ = fs::remove_dir_all(&dir);
+}
