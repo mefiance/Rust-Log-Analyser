@@ -406,3 +406,200 @@ fn config_file_overrides_defaults_via_rla_config_path() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ci_mode_writes_github_step_summary_and_exits_3_on_broken_logs() {
+    let dir = unique_temp_dir("ci-broken");
+    let summary_path = dir.join("step_summary.md");
+    fs::write(&summary_path, "## Existing Summary\n").expect("seed step summary");
+
+    let mut child = Command::new(bin_path())
+        .env("GITHUB_STEP_SUMMARY", &summary_path)
+        .arg("--ci")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla --ci");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin piped");
+        stdin
+            .write_all(b"api-1  | 2026-12-12T06:00:00Z ERROR bind: address already in use\n")
+            .expect("write stdin");
+    }
+
+    let output = child.wait_with_output().expect("wait rla --ci");
+    assert_eq!(output.status.code(), Some(3));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("\x1b["));
+
+    let summary = fs::read_to_string(&summary_path).expect("read step summary");
+    assert!(summary.starts_with("## Existing Summary\n\n### RLA Report"));
+    assert!(summary.contains("Host port already allocated"));
+    assert!(summary.contains("<details>"));
+    assert!(summary.contains("FAILED (exit 3)"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ci_mode_exits_0_on_healthy_logs_and_writes_summary() {
+    let dir = unique_temp_dir("ci-healthy");
+    let summary_path = dir.join("step_summary.md");
+
+    let mut child = Command::new(bin_path())
+        .env("GITHUB_STEP_SUMMARY", &summary_path)
+        .arg("--ci")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla --ci healthy");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin piped");
+        stdin
+            .write_all(b"api-1  | 2026-12-12T06:00:00Z INFO server listening on 0.0.0.0:8080\n")
+            .expect("write stdin");
+    }
+
+    let output = child.wait_with_output().expect("wait rla --ci healthy");
+    assert_eq!(output.status.code(), Some(0));
+
+    let summary = fs::read_to_string(&summary_path).expect("read step summary");
+    assert!(summary.contains("#### Summary: Logs look healthy"));
+    assert!(summary.contains("PASSED"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fail_on_warning_returns_4_and_fail_on_never_returns_0() {
+    let dir = unique_temp_dir("fail-on");
+    let summary_path = dir.join("summary.md");
+    let warn_log = b"api-1  | 2026-12-12T06:00:00Z WARN retrying upstream request\n";
+
+    let mut warn_child = Command::new(bin_path())
+        .args(["--no-color", "--no-prompt", "--fail-on", "warning"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla warn");
+    warn_child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(warn_log)
+        .expect("write warn log");
+    let warn_output = warn_child.wait_with_output().expect("wait rla warn");
+    assert_eq!(warn_output.status.code(), Some(4));
+
+    let mut err_child = Command::new(bin_path())
+        .args(["--no-color", "--no-prompt", "--fail-on", "error"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla err");
+    err_child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(warn_log)
+        .expect("write warn log");
+    let err_output = err_child.wait_with_output().expect("wait rla err");
+    assert_eq!(err_output.status.code(), Some(0));
+
+    let mut never_child = Command::new(bin_path())
+        .env("GITHUB_STEP_SUMMARY", &summary_path)
+        .args(["--ci", "--fail-on", "never"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla never");
+    never_child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(b"api-1  | 2026-12-12T06:00:00Z ERROR bind: address already in use\n")
+        .expect("write broken log");
+    let never_output = never_child.wait_with_output().expect("wait rla never");
+    assert_eq!(never_output.status.code(), Some(0));
+    let summary = fs::read_to_string(&summary_path).expect("read summary");
+    assert!(summary.contains("Host port already allocated"));
+    assert!(summary.contains("PASSED"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn summary_out_and_format_markdown_work_without_github_env() {
+    let dir = unique_temp_dir("summary-out");
+    let summary_path = dir.join("nested").join("report.md");
+
+    let mut child = Command::new(bin_path())
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .args(["--format", "markdown", "--summary-out"])
+        .arg(&summary_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla markdown");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(b"api-1  | 2026-12-12T06:00:00Z ERROR bind: address already in use\n")
+        .expect("write stdin");
+
+    let output = child.wait_with_output().expect("wait rla markdown");
+    assert_eq!(output.status.code(), Some(0));
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let file_md = fs::read_to_string(&summary_path).expect("read summary file");
+    assert!(stdout.contains("### RLA Report — `docker` (**BROKEN**)"));
+    assert_eq!(stdout, file_md);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn broken_pipe_exits_cleanly_without_error() {
+    let mut payload = String::new();
+    for idx in 0..20 {
+        payload.push_str(&format!(
+            "svc-{idx} | 2026-12-12T06:00:{:02}Z ERROR unexpected failure code-{idx} {}\n",
+            idx % 60,
+            "x".repeat(120)
+        ));
+    }
+
+    let mut child = Command::new(bin_path())
+        .args(["--no-color", "--no-prompt"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rla broken pipe");
+
+    drop(child.stdout.take());
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(payload.as_bytes())
+        .expect("write payload");
+
+    let output = child.wait_with_output().expect("wait rla broken pipe");
+    assert!(
+        output.status.success(),
+        "status: {:?}, stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+}
