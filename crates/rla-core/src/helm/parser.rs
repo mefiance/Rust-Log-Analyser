@@ -343,10 +343,9 @@ fn parse_lint_line<'a>(raw: &'a str, trimmed: &'a str) -> Option<ParsedHelmLine<
         (Severity::Error, r.trim())
     } else if let Some(r) = trimmed.strip_prefix("[WARNING] ") {
         (Severity::Warning, r.trim())
-    } else if let Some(r) = trimmed.strip_prefix("[INFO] ") {
-        (Severity::Info, r.trim())
     } else {
-        return None;
+        let r = trimmed.strip_prefix("[INFO] ")?;
+        (Severity::Info, r.trim())
     };
 
     let (component, kind) = if let Some((path, _)) = rest.split_once(':') {
@@ -488,10 +487,9 @@ fn parse_helmfile_line<'a>(raw: &'a str, trimmed: &'a str) -> Option<ParsedHelmL
         (HelmOp::Diff, r)
     } else if let Some(r) = trimmed.strip_prefix("Syncing ") {
         (HelmOp::Sync, r)
-    } else if let Some(r) = trimmed.strip_prefix("Destroying ") {
-        (HelmOp::Uninstall, r)
     } else {
-        return None;
+        let r = trimmed.strip_prefix("Destroying ")?;
+        (HelmOp::Uninstall, r)
     };
 
     let release = extract_kv_field(rest, "release=")?;
