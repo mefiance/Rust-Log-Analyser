@@ -102,6 +102,25 @@ rla --no-color --no-prompt -o out.json kubectl logs api-pod
 rla -o reports\docker.json docker compose logs --tail 200
 ```
 
+### 5. Optional shell automation & config file (`rla setup`)
+
+`rla` defaults to **manual mode** (it never touches your shell profile unless you opt in). To choose between manual usage and smart ripgrep-style shell wrappers:
+
+```bash
+# Interactive wizard: pick Manual vs Opt-in Automation (or --uninstall anytime)
+rla setup
+
+# Inspect active config path (~/.config/rla/config.toml or $RLA_CONFIG_PATH)
+rla config
+
+# Or load wrappers directly in your shell profile:
+eval "$(rla init zsh --all)"    # bash: rla init bash --all
+rla init fish --all | source    # fish
+# PowerShell: Invoke-Expression (& rla init powershell --all | Out-String)
+```
+
+Wrappers only intercept non-streaming interactive log commands (`docker logs`, `docker compose logs`, `kubectl logs`, `helm`, non-interactive `terraform`). Pipes, `-f`/`--follow`, and `RLA_BYPASS=1 <cmd>` always bypass straight to the real command.
+
 ---
 
 ## CLI Flags

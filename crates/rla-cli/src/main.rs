@@ -1,9 +1,11 @@
 mod cli;
+mod config;
 mod export;
 mod render;
 mod render_helm;
 mod render_terraform;
 mod runner;
+mod shell_init;
 
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use rla_core::{
 };
 
 use cli::Cli;
+use config::RlaConfig;
 
 enum InputSource {
     SingleMapped {
@@ -43,12 +46,30 @@ fn main() -> ExitCode {
 
 fn run() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
+    let cfg = RlaConfig::load();
+
+    if cli.files.is_empty()
+        && let Some(first) = cli.args.first()
+    {
+        match first.as_str() {
+            "init" => return shell_init::run_init(&cli.args[1..], &cfg),
+            "setup" => return shell_init::run_setup(&cli.args[1..]),
+            "config" => return shell_init::run_config(&cfg),
+            _ => {}
+        }
+    }
+
+    let threads = cli.threads.or(cfg.threads);
+    let max_events = cli.max_events.or(cfg.max_events).unwrap_or(15);
+    let no_color = cli.no_color || cfg.no_color;
+    let no_prompt = cli.no_prompt || cfg.no_prompt;
 
     let Some(input) = resolve_input(&cli)? else {
         eprintln!("Usage:");
         eprintln!("  rla docker compose logs --tail 50");
         eprintln!("  kubectl logs my-pod | rla");
         eprintln!("  rla /var/log/syslog -o report.json");
+        eprintln!("  rla setup                          # opt-in shell automation");
         return Ok(ExitCode::from(2));
     };
 
@@ -57,8 +78,8 @@ fn run() -> anyhow::Result<ExitCode> {
             mapped.as_bytes(),
             &AnalyzeOptions {
                 source: cli.source,
-                threads: cli.threads,
-                max_events: cli.max_events,
+                threads,
+                max_events,
                 command: None,
                 exit_code: None,
                 command_hint: None,
@@ -75,8 +96,8 @@ fn run() -> anyhow::Result<ExitCode> {
             bytes.as_slice(),
             &AnalyzeOptions {
                 source: cli.source,
-                threads: cli.threads,
-                max_events: cli.max_events,
+                threads,
+                max_events,
                 command: command.clone(),
                 exit_code: *exit_code,
                 command_hint: *command_hint,
@@ -85,7 +106,7 @@ fn run() -> anyhow::Result<ExitCode> {
         ),
     };
 
-    let use_color = !cli.no_color && io::stdout().is_terminal() && render::enable_ansi_support();
+    let use_color = !no_color && io::stdout().is_terminal() && render::enable_ansi_support();
     {
         let stdout = io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
@@ -97,7 +118,7 @@ fn run() -> anyhow::Result<ExitCode> {
         export::write_json_report(&report, out_path)?;
         println!("Saved JSON report to {}", out_path.display());
     } else {
-        export::maybe_prompt_json_export(&report, cli.no_prompt)?;
+        export::maybe_prompt_json_export(&report, no_prompt)?;
     }
 
     Ok(ExitCode::SUCCESS)
