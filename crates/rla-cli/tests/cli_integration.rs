@@ -350,3 +350,59 @@ fn helm_debug_log_file_extracts_analytics() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn init_subcommand_generates_shell_wrappers_for_zsh_and_powershell() {
+    let zsh = Command::new(bin_path())
+        .args(["init", "zsh", "--all"])
+        .output()
+        .expect("run rla init zsh --all");
+    assert!(zsh.status.success());
+    let zsh_out = String::from_utf8_lossy(&zsh.stdout);
+    assert!(zsh_out.contains("RLA_BYPASS"));
+    assert!(zsh_out.contains("docker()"));
+    assert!(zsh_out.contains("helm()"));
+
+    let ps = Command::new(bin_path())
+        .args(["init", "powershell", "--all"])
+        .output()
+        .expect("run rla init powershell --all");
+    assert!(ps.status.success());
+    let ps_out = String::from_utf8_lossy(&ps.stdout);
+    assert!(ps_out.contains("function kubectl"));
+    assert!(ps_out.contains("IsOutputRedirected"));
+}
+
+#[test]
+fn config_file_overrides_defaults_via_rla_config_path() {
+    let dir = unique_temp_dir("config");
+    let cfg_file = dir.join("config.toml");
+    fs::write(
+        &cfg_file,
+        "mode = \"auto\"\nmax_events = 1\nthreads = 2\nauto_wrap = [\"docker\"]\n",
+    )
+    .expect("write config.toml");
+
+    let cfg_out = Command::new(bin_path())
+        .env("RLA_CONFIG_PATH", &cfg_file)
+        .arg("config")
+        .output()
+        .expect("run rla config");
+    assert!(cfg_out.status.success());
+    let cfg_stdout = String::from_utf8_lossy(&cfg_out.stdout);
+    assert!(cfg_stdout.contains("mode = \"auto\""));
+    assert!(cfg_stdout.contains("max_events = 1"));
+    assert!(cfg_stdout.contains("auto_wrap = [\"docker\"]"));
+
+    let init_out = Command::new(bin_path())
+        .env("RLA_CONFIG_PATH", &cfg_file)
+        .args(["init", "zsh"])
+        .output()
+        .expect("run rla init zsh");
+    assert!(init_out.status.success());
+    let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+    assert!(init_stdout.contains("docker()"));
+    assert!(!init_stdout.contains("kubectl()"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

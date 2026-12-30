@@ -9,7 +9,7 @@ use rla_core::LogSource;
     name = "rla",
     version,
     about = "RLA (Rust Log Analyser) — fast multithreaded log interpreter for Docker, k3s, Linux/Ubuntu OS, Git, Terraform/OpenTofu, and Helm/Helmfile",
-    after_help = "Examples:\n  rla docker compose logs --tail 50\n  kubectl logs my-pod | rla\n  rla helm upgrade --install my-api ./chart --debug\n  rla terraform plan\n  terraform apply -json | rla\n  rla /var/log/syslog -o report.json\n  rla -s git git log -n 20"
+    after_help = "Examples:\n  rla docker compose logs --tail 50\n  kubectl logs my-pod | rla\n  rla helm upgrade --install my-api ./chart --debug\n  rla terraform plan\n  terraform apply -json | rla\n  rla /var/log/syslog -o report.json\n  rla setup\n  eval \"$(rla init zsh --all)\""
 )]
 pub struct Cli {
     /// Override log source auto-detection (auto, docker, k3s, os, git, terraform, helm, generic).
@@ -28,9 +28,9 @@ pub struct Cli {
     #[arg(short, long, value_name = "N")]
     pub threads: Option<usize>,
 
-    /// Maximum condensed OK milestone events to display.
-    #[arg(long, default_value_t = 15, value_name = "N")]
-    pub max_events: usize,
+    /// Maximum condensed OK milestone events to display (defaults to 15 or config value).
+    #[arg(long, value_name = "N")]
+    pub max_events: Option<usize>,
 
     /// Disable ANSI color output.
     #[arg(long)]
