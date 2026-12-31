@@ -16,13 +16,28 @@ cargo build --manifest-path fvr/Cargo.toml --release --workspace
 ```bash
 fvr                         # scan current directory
 fvr compose.yml Dockerfile  # scan explicit files/directories
+fvr --staged                # scan only Git staged config files
 fvr --fix --dry-run         # preview safe auto-fixes without modifying files
 fvr --fix                   # apply safe auto-fixes in place
+fvr --interactive           # prompt to apply safe fixes (and re-stage clean staged files)
 fvr --fail-on warning       # fail CI/pre-commit hooks on warnings too
 fvr --format json           # emit structured ScanSummary JSON
 ```
 
-## Checks (`v0.1.0`)
+## Git Pre-Commit Hook
+
+Install `fvr` as a safe, idempotent `.git/hooks/pre-commit` check (preserves existing shell hooks, refuses to overwrite non-shell hooks unless `--force` is passed):
+
+```bash
+fvr hook install                       # interactive safe-fix prompts, fails on error
+fvr hook install --fail-on warning     # stricter pre-commit gate
+fvr hook install --no-interactive      # never prompt (CI/automated environments)
+fvr hook status                        # inspect hook installation state
+fvr hook uninstall                     # remove only the fvr block
+FVR_SKIP=1 git commit -m "wip"         # bypass once
+```
+
+## Checks (`v0.2.0`)
 
 - **File hygiene:** CRLF line endings (auto-fix), missing trailing newline (auto-fix), trailing whitespace (auto-fix), hardcoded secret leaks (AWS keys, GitHub/Slack tokens, PEM private keys, literal secret assignments — values are never echoed).
 - **YAML:** tab indentation (auto-fix), unclosed quotes, unbalanced flow brackets, missing space after `:` (auto-fix), duplicate keys per document/scope, block-scalar-aware skipping, Compose/Kubernetes/GitHub Actions typo keys (auto-fix), missing `apiVersion`/`kind`, unpinned `:latest` images, `privileged: true`, unpinned `@main`/`@master` actions.
