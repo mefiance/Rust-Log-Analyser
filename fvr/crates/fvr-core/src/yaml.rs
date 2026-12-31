@@ -153,6 +153,36 @@ struct ScopeFrame {
     seen_keys: HashSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndentKind {
+    Container,
+    Scalar,
+    SequenceItem {
+        content_indent: Option<usize>,
+        is_scalar_item: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IndentFrame {
+    indent: usize,
+    kind: IndentKind,
+}
+
+#[derive(Default)]
+struct IndentTracker {
+    frames: Vec<IndentFrame>,
+    base_step: Option<usize>,
+}
+
+struct SameIndentLine<'a> {
+    indent: usize,
+    indent_span: Span,
+    content: &'a str,
+    is_seq: bool,
+    mapping: Option<&'a MappingLine<'a>>,
+}
+
 struct MappingLine<'a> {
     key: &'a str,
     key_span: Span,
@@ -194,6 +224,8 @@ impl ConfigAnalyzer for YamlAnalyzer {
 
     fn check_syntax(&self, src: &str, out: &mut Vec<Diagnostic>) {
         let mut block_indent: Option<usize> = None;
+        let mut flow_depth: isize = 0;
+        let mut indent_tracker = IndentTracker::default();
         let mut scopes: Vec<ScopeFrame> = vec![ScopeFrame::default()];
         let mut offset = 0usize;
 
@@ -222,6 +254,8 @@ impl ConfigAnalyzer for YamlAnalyzer {
             if trimmed == "---" || trimmed == "..." || trimmed.starts_with("--- ") {
                 scopes.clear();
                 scopes.push(ScopeFrame::default());
+                indent_tracker.reset();
+                flow_depth = 0;
                 continue;
             }
 
@@ -229,12 +263,23 @@ impl ConfigAnalyzer for YamlAnalyzer {
                 continue;
             }
 
-            check_tab_indentation(line, line_start, out);
+            let target_tab_spaces = indent_tracker.suggest_tab_indent(line);
+            check_tab_indentation(line, line_start, target_tab_spaces, out);
             check_unclosed_quote(line, line_start, out);
             check_unbalanced_brackets(line, line_start, out);
             check_missing_colon_space(line, line_start, out);
 
+            if flow_depth == 0 {
+                indent_tracker.observe_line(line, line_start, target_tab_spaces, out);
+            }
+            flow_depth = (flow_depth + net_flow_delta(line)).max(0);
+
             let stripped_ws = &line[leading_ws_bytes(line)..];
+            if let Some(after_dash) = stripped_ws.strip_prefix("- ")
+                && starts_block_scalar(after_dash)
+            {
+                block_indent = Some(indent);
+            }
             let effective_indent = if stripped_ws.starts_with("- ") {
                 indent + 2
             } else {
@@ -594,13 +639,21 @@ fn check_typo_key(
     }
 }
 
-fn check_tab_indentation(line: &str, line_start: usize, out: &mut Vec<Diagnostic>) {
+fn check_tab_indentation(
+    line: &str,
+    line_start: usize,
+    target_spaces: Option<usize>,
+    out: &mut Vec<Diagnostic>,
+) {
     let lead_bytes = leading_ws_bytes(line);
     let lead = &line[..lead_bytes];
+    let Some(spaces) = target_spaces else {
+        return;
+    };
     if !lead.contains('\t') {
         return;
     }
-    let replacement = lead.replace('\t', "  ");
+    let replacement = " ".repeat(spaces);
     out.push(Diagnostic {
         id: "yaml_tab_indentation".into(),
         stage: Stage::Syntax,
@@ -612,7 +665,7 @@ fn check_tab_indentation(line: &str, line_start: usize, out: &mut Vec<Diagnostic
         message: "Tab character used for YAML indentation".into(),
         explanation: "The YAML specification forbids tab characters in indentation.".into(),
         remediation: Some(Remediation::TextPatch {
-            summary: "Replace leading tabs with 2 spaces per tab".into(),
+            summary: format!("Replace leading tabs with {spaces} spaces"),
             safety: FixSafety::Safe,
             edits: vec![TextEdit {
                 span: Span {
@@ -760,6 +813,582 @@ fn bracket_error(start: usize, message: &str) -> Diagnostic {
                 .into(),
         remediation: None,
     }
+}
+
+impl IndentTracker {
+    fn reset(&mut self) {
+        self.frames.clear();
+        self.base_step = None;
+    }
+
+    fn suggest_tab_indent(&self, line: &str) -> Option<usize> {
+        let lead_bytes = leading_ws_bytes(line);
+        let lead = &line[..lead_bytes];
+        if !lead.contains('\t') {
+            return None;
+        }
+        let naive = leading_visual_indent(line);
+        let step = self.base_step.unwrap_or(2);
+        let expected = match self.frames.last().map(|f| (f.indent, f.kind)) {
+            None => 0,
+            Some((ind, IndentKind::Container)) => ind + step,
+            Some((ind, IndentKind::Scalar)) => ind,
+            Some((
+                ind,
+                IndentKind::SequenceItem {
+                    is_scalar_item: true,
+                    ..
+                },
+            )) => ind,
+            Some((
+                _,
+                IndentKind::SequenceItem {
+                    content_indent: Some(ci),
+                    is_scalar_item: false,
+                },
+            )) => ci,
+            Some((
+                ind,
+                IndentKind::SequenceItem {
+                    content_indent: None,
+                    is_scalar_item: false,
+                },
+            )) => ind + step,
+        };
+        Some(naive.max(expected))
+    }
+
+    fn observe_line(
+        &mut self,
+        line: &str,
+        line_start: usize,
+        tab_resolved_indent: Option<usize>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        let lead_bytes = leading_ws_bytes(line);
+        if let Some(resolved) = tab_resolved_indent {
+            let content = &line[lead_bytes..];
+            let is_seq = content == "-" || content.starts_with("- ");
+            let mapping = parse_mapping_line(line, line_start);
+            if self.frames.last().is_some_and(|f| f.indent == resolved) && !is_seq {
+                self.frames.pop();
+            }
+            self.push_line_frames(resolved, content, is_seq, mapping.as_ref());
+            return;
+        }
+
+        let indent = lead_bytes;
+        let indent_span = Span {
+            start: line_start,
+            end: line_start + indent,
+        };
+        let content = &line[indent..];
+        let is_seq = content == "-" || content.starts_with("- ");
+        let mapping = parse_mapping_line(line, line_start);
+        let missing_colon_map = mapping.is_none() && !is_seq && has_missing_colon_key(content);
+        let is_structured = is_seq || mapping.is_some() || missing_colon_map;
+
+        let is_container_mapping = mapping.as_ref().is_some_and(|m| {
+            let clean_val = strip_inline_comment(m.value).trim();
+            clean_val.is_empty()
+        });
+        let is_leaf_line = !is_container_mapping && !is_seq;
+
+        let Some(prev_top) = self.frames.last().copied() else {
+            if indent > 0 {
+                let remediation = if is_leaf_line {
+                    Some(make_indent_patch(indent_span, 0))
+                } else {
+                    Some(Remediation::Advice {
+                        summary: "Remove leading spaces so top-level YAML starts at column 0"
+                            .into(),
+                    })
+                };
+                out.push(Diagnostic {
+                    id: "yaml_indentation_mismatch".into(),
+                    stage: Stage::Syntax,
+                    severity: Severity::Error,
+                    span: Some(indent_span),
+                    message: format!(
+                        "Top-level YAML line starts with {indent} space(s) instead of 0"
+                    ),
+                    explanation: "The root block of a YAML document should start without leading indentation.".into(),
+                    remediation,
+                });
+                let logical_indent = if is_leaf_line { 0 } else { indent };
+                self.push_line_frames(logical_indent, content, is_seq, mapping.as_ref());
+            } else {
+                self.push_line_frames(0, content, is_seq, mapping.as_ref());
+            }
+            return;
+        };
+
+        if indent < prev_top.indent {
+            let mut just_above = prev_top.indent;
+            while let Some(top) = self.frames.last() {
+                if top.indent > indent {
+                    just_above = top.indent;
+                    self.frames.pop();
+                } else {
+                    break;
+                }
+            }
+
+            if !is_seq {
+                while self.frames.last().is_some_and(|f| {
+                    f.indent == indent && matches!(f.kind, IndentKind::SequenceItem { .. })
+                }) {
+                    self.frames.pop();
+                }
+            }
+
+            if let Some(top) = self.frames.last().copied()
+                && top.indent == indent
+            {
+                self.apply_same_indent(
+                    SameIndentLine {
+                        indent,
+                        indent_span,
+                        content,
+                        is_seq,
+                        mapping: mapping.as_ref(),
+                    },
+                    top.kind,
+                    out,
+                );
+                return;
+            }
+
+            let lower = self.frames.last().map_or(0, |f| f.indent);
+            let dist_lower = indent.abs_diff(lower);
+            let dist_above = just_above.abs_diff(indent);
+            let remediation = if is_leaf_line && dist_above == 1 && dist_lower >= 3 {
+                Some(make_indent_patch(indent_span, just_above))
+            } else if is_leaf_line && dist_lower == 1 && dist_above >= 3 {
+                Some(make_indent_patch(indent_span, lower))
+            } else {
+                Some(Remediation::Advice {
+                    summary: format!("Align indentation to {lower} or {just_above} spaces"),
+                })
+            };
+
+            out.push(Diagnostic {
+                id: "yaml_indentation_mismatch".into(),
+                stage: Stage::Syntax,
+                severity: Severity::Error,
+                span: Some(indent_span),
+                message: format!(
+                    "Indentation mismatch: found {indent} space(s), expected {lower} or {just_above} space(s)"
+                ),
+                explanation: "De-indented YAML lines must align exactly with an enclosing parent block.".into(),
+                remediation,
+            });
+
+            if !is_leaf_line {
+                self.push_line_frames(indent, content, is_seq, mapping.as_ref());
+            }
+            return;
+        }
+
+        if indent == prev_top.indent {
+            self.apply_same_indent(
+                SameIndentLine {
+                    indent,
+                    indent_span,
+                    content,
+                    is_seq,
+                    mapping: mapping.as_ref(),
+                },
+                prev_top.kind,
+                out,
+            );
+            return;
+        }
+
+        match prev_top.kind {
+            IndentKind::Scalar
+            | IndentKind::SequenceItem {
+                is_scalar_item: true,
+                ..
+            } => {
+                if !is_structured {
+                    return;
+                }
+                let expected = prev_top.indent;
+                let can_safe_fix = (is_leaf_line
+                    || (is_seq && is_scalar_sequence_line(content, mapping.as_ref())))
+                    && indent == expected + 1;
+                let remediation = if can_safe_fix {
+                    Some(make_indent_patch(indent_span, expected))
+                } else {
+                    Some(Remediation::Advice {
+                        summary: format!(
+                            "Align with sibling at {expected} space(s), or remove the inline value on the parent line"
+                        ),
+                    })
+                };
+                out.push(Diagnostic {
+                    id: "yaml_unexpected_indent".into(),
+                    stage: Stage::Syntax,
+                    severity: Severity::Error,
+                    span: Some(indent_span),
+                    message: format!(
+                        "Unexpected indentation: found {indent} space(s) under a line that already has a value (expected {expected} space(s))"
+                    ),
+                    explanation: "A YAML key or list item with an inline value cannot have indented child keys or list items underneath it.".into(),
+                    remediation,
+                });
+                if !can_safe_fix && !is_leaf_line {
+                    self.push_line_frames(indent, content, is_seq, mapping.as_ref());
+                }
+            }
+            IndentKind::SequenceItem {
+                content_indent: None,
+                is_scalar_item: false,
+            } => {
+                let delta = indent - prev_top.indent;
+                if !delta.is_multiple_of(2) {
+                    let expected = prev_top.indent + self.base_step.unwrap_or(2);
+                    out.push(Diagnostic {
+                        id: "yaml_indentation_mismatch".into(),
+                        stage: Stage::Syntax,
+                        severity: Severity::Error,
+                        span: Some(indent_span),
+                        message: format!(
+                            "Odd indentation under `-`: found {indent} space(s), expected {expected} space(s)"
+                        ),
+                        explanation: "Indented content under a bare `-` list item should use a consistent even space step.".into(),
+                        remediation: Some(Remediation::Advice {
+                            summary: format!("Indent to {expected} spaces"),
+                        }),
+                    });
+                }
+                if let Some(last) = self.frames.last_mut() {
+                    last.kind = IndentKind::SequenceItem {
+                        content_indent: Some(indent),
+                        is_scalar_item: false,
+                    };
+                }
+                self.push_non_seq_frame(indent, is_container_mapping);
+            }
+            IndentKind::SequenceItem {
+                content_indent: Some(ci),
+                is_scalar_item: false,
+            } => {
+                out.push(Diagnostic {
+                    id: "yaml_indentation_mismatch".into(),
+                    stage: Stage::Syntax,
+                    severity: Severity::Error,
+                    span: Some(indent_span),
+                    message: format!(
+                        "Indentation mismatch inside list item: found {indent} space(s), expected {ci} space(s)"
+                    ),
+                    explanation: "All keys inside the same YAML list item must start at the same column.".into(),
+                    remediation: if is_leaf_line {
+                        Some(make_indent_patch(indent_span, ci))
+                    } else {
+                        Some(Remediation::Advice {
+                            summary: format!("Align key to {ci} spaces"),
+                        })
+                    },
+                });
+            }
+            IndentKind::Container => {
+                let delta = indent - prev_top.indent;
+                if is_seq {
+                    if !delta.is_multiple_of(2) {
+                        let step = self.base_step.unwrap_or(2);
+                        let expected = prev_top.indent + step;
+                        let scalar_seq = is_scalar_sequence_line(content, mapping.as_ref());
+                        let remediation = if scalar_seq {
+                            Some(make_indent_patch(indent_span, expected))
+                        } else {
+                            Some(Remediation::Advice {
+                                summary: format!("Indent list item `-` to {expected} spaces"),
+                            })
+                        };
+                        out.push(Diagnostic {
+                            id: "yaml_indentation_mismatch".into(),
+                            stage: Stage::Syntax,
+                            severity: Severity::Error,
+                            span: Some(indent_span),
+                            message: format!(
+                                "Odd list indentation: found {indent} space(s) (+{delta} from parent), expected {expected} space(s)"
+                            ),
+                            explanation: "YAML list items should use a consistent even indentation step (such as 2 spaces).".into(),
+                            remediation,
+                        });
+                        let logical_indent = if scalar_seq { expected } else { indent };
+                        self.push_line_frames(logical_indent, content, true, mapping.as_ref());
+                    } else {
+                        if self.base_step.is_none() && (delta == 2 || delta == 4) {
+                            self.base_step = Some(delta);
+                        }
+                        self.push_line_frames(indent, content, true, mapping.as_ref());
+                    }
+                } else if let Some(step) = self.base_step {
+                    let expected = prev_top.indent + step;
+                    if delta != step {
+                        let remediation = if is_leaf_line {
+                            Some(make_indent_patch(indent_span, expected))
+                        } else {
+                            Some(Remediation::Advice {
+                                summary: format!(
+                                    "Indent block by {step} spaces to {expected} spaces"
+                                ),
+                            })
+                        };
+                        out.push(Diagnostic {
+                            id: "yaml_indentation_mismatch".into(),
+                            stage: Stage::Syntax,
+                            severity: Severity::Error,
+                            span: Some(indent_span),
+                            message: format!(
+                                "Inconsistent indentation: found {indent} space(s) (+{delta} from parent), expected {expected} space(s) (+{step} step)"
+                            ),
+                            explanation: "All nested YAML blocks in a file should use a consistent space step.".into(),
+                            remediation,
+                        });
+                        let logical_indent = if is_leaf_line { expected } else { indent };
+                        self.push_non_seq_frame(logical_indent, is_container_mapping);
+                    } else {
+                        self.push_non_seq_frame(indent, is_container_mapping);
+                    }
+                } else if delta == 2 || delta == 4 {
+                    self.base_step = Some(delta);
+                    self.push_non_seq_frame(indent, is_container_mapping);
+                } else {
+                    let expected = prev_top.indent + 2;
+                    let remediation = if is_leaf_line {
+                        Some(make_indent_patch(indent_span, expected))
+                    } else {
+                        Some(Remediation::Advice {
+                            summary: format!(
+                                "Use standard 2-space indentation ({expected} spaces)"
+                            ),
+                        })
+                    };
+                    out.push(Diagnostic {
+                        id: "yaml_indentation_mismatch".into(),
+                        stage: Stage::Syntax,
+                        severity: Severity::Error,
+                        span: Some(indent_span),
+                        message: format!(
+                            "Odd indentation step: found {indent} space(s) (+{delta} from parent), expected {expected} space(s)"
+                        ),
+                        explanation: "Standard YAML files indent nested keys by 2 spaces (or 4 spaces consistently).".into(),
+                        remediation,
+                    });
+                    let logical_indent = if is_leaf_line { expected } else { indent };
+                    self.push_non_seq_frame(logical_indent, is_container_mapping);
+                }
+            }
+        }
+    }
+
+    fn apply_same_indent(
+        &mut self,
+        line: SameIndentLine<'_>,
+        top_kind: IndentKind,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if line.is_seq {
+            match top_kind {
+                IndentKind::SequenceItem { .. } => {
+                    self.frames.pop();
+                    self.push_line_frames(line.indent, line.content, true, line.mapping);
+                }
+                IndentKind::Container => {
+                    self.push_line_frames(line.indent, line.content, true, line.mapping);
+                }
+                IndentKind::Scalar => {
+                    out.push(Diagnostic {
+                        id: "yaml_indentation_mismatch".into(),
+                        stage: Stage::Syntax,
+                        severity: Severity::Error,
+                        span: Some(line.indent_span),
+                        message: format!(
+                            "List item `-` at {} space(s) cannot align with a sibling `key: value` mapping",
+                            line.indent
+                        ),
+                        explanation: "A YAML sequence `-` must live under a parent key without an inline value.".into(),
+                        remediation: None,
+                    });
+                }
+            }
+        } else {
+            while self.frames.last().is_some_and(|f| {
+                f.indent == line.indent && matches!(f.kind, IndentKind::SequenceItem { .. })
+            }) {
+                self.frames.pop();
+            }
+            let is_container = line
+                .mapping
+                .is_some_and(|m| strip_inline_comment(m.value).trim().is_empty());
+            if self.frames.last().is_some_and(|f| f.indent == line.indent) {
+                self.frames.pop();
+            }
+            self.push_non_seq_frame(line.indent, is_container);
+        }
+    }
+
+    fn push_line_frames(
+        &mut self,
+        indent: usize,
+        content: &str,
+        is_seq: bool,
+        mapping: Option<&MappingLine<'_>>,
+    ) {
+        if !is_seq {
+            let is_container =
+                mapping.is_some_and(|m| strip_inline_comment(m.value).trim().is_empty());
+            self.push_non_seq_frame(indent, is_container);
+            return;
+        }
+
+        if content == "-" {
+            self.frames.push(IndentFrame {
+                indent,
+                kind: IndentKind::SequenceItem {
+                    content_indent: None,
+                    is_scalar_item: false,
+                },
+            });
+            return;
+        }
+
+        let after_dash = &content[2..];
+        let extra_ws = leading_ws_bytes(after_dash);
+        let content_col = indent + 2 + extra_ws;
+
+        if let Some(m) = mapping {
+            self.frames.push(IndentFrame {
+                indent,
+                kind: IndentKind::SequenceItem {
+                    content_indent: Some(content_col),
+                    is_scalar_item: false,
+                },
+            });
+            let clean_val = strip_inline_comment(m.value).trim();
+            let is_container = clean_val.is_empty();
+            self.push_non_seq_frame(content_col, is_container);
+        } else {
+            let trimmed_after = after_dash.trim_start();
+            let is_nested_seq = trimmed_after == "-" || trimmed_after.starts_with("- ");
+            self.frames.push(IndentFrame {
+                indent,
+                kind: IndentKind::SequenceItem {
+                    content_indent: None,
+                    is_scalar_item: !is_nested_seq,
+                },
+            });
+        }
+    }
+
+    fn push_non_seq_frame(&mut self, indent: usize, is_container: bool) {
+        self.frames.push(IndentFrame {
+            indent,
+            kind: if is_container {
+                IndentKind::Container
+            } else {
+                IndentKind::Scalar
+            },
+        });
+    }
+}
+
+fn is_scalar_sequence_line(content: &str, mapping: Option<&MappingLine<'_>>) -> bool {
+    if content == "-" || mapping.is_some() {
+        return false;
+    }
+    if let Some(after_dash) = content.strip_prefix("- ") {
+        let trimmed = after_dash.trim_start();
+        return trimmed != "-" && !trimmed.starts_with("- ") && !starts_block_scalar(trimmed);
+    }
+    false
+}
+
+fn has_missing_colon_key(content: &str) -> bool {
+    if content.is_empty()
+        || content.starts_with('#')
+        || content.starts_with("- ")
+        || content.starts_with('"')
+        || content.starts_with('\'')
+        || content.starts_with('{')
+        || content.starts_with('[')
+    {
+        return false;
+    }
+    let stripped = strip_inline_comment(content).trim_end();
+    if stripped.contains(": ") || stripped.ends_with(':') || stripped.contains("://") {
+        return false;
+    }
+    let Some(colon_pos) = stripped.find(':') else {
+        return false;
+    };
+    let key = &stripped[..colon_pos];
+    let val = &stripped[colon_pos + 1..];
+    !key.is_empty()
+        && !val.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+fn make_indent_patch(span: Span, target_spaces: usize) -> Remediation {
+    Remediation::TextPatch {
+        summary: format!("Adjust indentation to {target_spaces} space(s)"),
+        safety: FixSafety::Safe,
+        edits: vec![TextEdit {
+            span,
+            replacement: " ".repeat(target_spaces),
+        }],
+    }
+}
+
+fn net_flow_delta(line: &str) -> isize {
+    let mut delta = 0isize;
+    let mut quote: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        match quote {
+            Some('"') => {
+                if ch == '\\' {
+                    let _ = chars.next();
+                } else if ch == '"' {
+                    quote = None;
+                }
+                continue;
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                        let _ = chars.next();
+                    } else {
+                        quote = None;
+                    }
+                }
+                continue;
+            }
+            Some(_) => {}
+            None => {
+                if ch == '#' && (idx == 0 || line[..idx].ends_with(char::is_whitespace)) {
+                    break;
+                }
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    continue;
+                }
+            }
+        }
+        match ch {
+            '[' | '{' => delta += 1,
+            ']' | '}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
 }
 
 fn check_missing_colon_space(line: &str, line_start: usize, out: &mut Vec<Diagnostic>) {
@@ -1023,7 +1652,7 @@ services:
 
         let (patched, applied) = apply_safe_fixes(src, &diags);
         assert_eq!(applied, 2);
-        assert!(patched.contains("\n  image: nginx:1.27"));
+        assert!(patched.contains("\n    image: nginx:1.27"));
         assert!(patched.contains("environment:"));
     }
 
@@ -1111,5 +1740,101 @@ jobs:
         YamlAnalyzer::for_path(Path::new(".github/workflows/deploy.yml"))
             .check_logic(gha, &mut gha_diags);
         assert!(gha_diags.iter().any(|d| d.id == "yaml_gha_unpinned_action"));
+    }
+
+    #[test]
+    fn detects_and_fixes_indentation_spacing_mismatches() {
+        let extra_space_under_scalar = "\
+services:
+  api:
+    image: nginx:1.27
+     restart: always
+    ports:
+      - \"8080:80\"
+       - \"9090:90\"
+";
+        let analyzer = YamlAnalyzer::for_path(Path::new("compose.yml"));
+        let mut diags = Vec::new();
+        analyzer.check_syntax(extra_space_under_scalar, &mut diags);
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.id == "yaml_unexpected_indent")
+                .count(),
+            2
+        );
+        let (patched, applied) = apply_safe_fixes(extra_space_under_scalar, &diags);
+        assert_eq!(applied, 2);
+        assert_eq!(
+            patched,
+            "\
+services:
+  api:
+    image: nginx:1.27
+    restart: always
+    ports:
+      - \"8080:80\"
+      - \"9090:90\"
+"
+        );
+
+        let odd_first_child = "\
+services:
+  api:
+     image: nginx:1.27
+    restart: always
+";
+        let mut odd_diags = Vec::new();
+        analyzer.check_syntax(odd_first_child, &mut odd_diags);
+        assert_eq!(odd_diags.len(), 1);
+        assert_eq!(odd_diags[0].id, "yaml_indentation_mismatch");
+        let (odd_patched, odd_applied) = apply_safe_fixes(odd_first_child, &odd_diags);
+        assert_eq!(odd_applied, 1);
+        assert!(odd_patched.contains("    image: nginx:1.27\n    restart: always\n"));
+
+        let orphan_deindent = "\
+services:
+  api:
+    image: nginx:1.27
+   restart: always
+";
+        let mut deindent_diags = Vec::new();
+        analyzer.check_syntax(orphan_deindent, &mut deindent_diags);
+        assert_eq!(deindent_diags.len(), 1);
+        assert_eq!(deindent_diags[0].id, "yaml_indentation_mismatch");
+        assert!(deindent_diags[0].message.contains("expected 2 or 4"));
+    }
+
+    #[test]
+    fn allows_dash_aligned_lists_and_consistent_four_space_yaml() {
+        let k8s_dash_aligned = "\
+apiVersion: v1
+kind: Pod
+spec:
+  containers:
+  - name: app
+    image: nginx:1.27
+  volumes:
+  - name: cache
+    emptyDir: {}
+";
+        let analyzer = YamlAnalyzer::default();
+        let mut diags = Vec::new();
+        analyzer.check_syntax(k8s_dash_aligned, &mut diags);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+        let four_space = "\
+services:
+    api:
+        image: nginx:1.27
+        ports:
+            - \"8080:80\"
+";
+        let mut four_diags = Vec::new();
+        analyzer.check_syntax(four_space, &mut four_diags);
+        assert!(
+            four_diags.is_empty(),
+            "unexpected diagnostics: {four_diags:?}"
+        );
     }
 }

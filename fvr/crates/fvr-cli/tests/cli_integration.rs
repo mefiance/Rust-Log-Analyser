@@ -90,7 +90,7 @@ fn fix_dry_run_does_not_modify_and_fix_repairs_safe_issues() {
     );
     assert_eq!(
         fs::read_to_string(&yml).expect("read yml after"),
-        "services:\n  api:\n  image: nginx:1.27\n    environment:\n      FOO: bar\n"
+        "services:\n  api:\n    image: nginx:1.27\n    environment:\n      FOO: bar\n"
     );
 
     let recheck = Command::new(bin_path())
